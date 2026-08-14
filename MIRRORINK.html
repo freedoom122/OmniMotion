@@ -1,0 +1,1076 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  MIRRORINK — DRAW ON YOUR FACE WITH YOUR HAND
+  A single-file, zero-dependency drawing instrument.
+
+  CONCEPT
+    - Your webcam is the full-screen background (you look at yourself)
+    - One glowing cursor follows your index fingertip (hard-lerped, no jitter)
+    - Open hand  = draw neon lines
+    - Fist       = eraser
+    - Pinch      = click / select (works on the menu, with a 0.3s loading ring)
+    - Swipe L/R  = change brush color
+    - Hand high  = bigger brush / hand low = smaller
+    - Double pinch = open / close the big menu
+    - The only place tracking is visualized is the tiny PIP corner preview
+    - Everything is one hamburger menu away: drawing, visuals, effects,
+      camera, system. You can drive it all with your hand.
+
+  STACK
+    - Vanilla JS + Canvas 2D + Web Audio (no)
+    - MediaPipe HandLandmarker from jsDelivr (one hand, lite model)
+    - Tracking loop runs at MediaPipe's own pace (~30fps), the render loop
+      runs at 60fps and lerps the cursor between detections
+    - Drawings persist to localStorage and export as PNG over your webcam
+
+  LAYERS (z-order)
+    - #cam    : video element, object-fit cover, z-index 0  (your face)
+    - #fx     : canvas — drawing + particles + effects + cursor, z-index 1
+    - #ui     : DOM overlay — hamburger, PIP, indicators, drawer, z-index 100
+  ============================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#05070c">
+<title>MIRRORINK // DRAW ON YOUR FACE</title>
+<style>
+/* ==========================================================================
+   BASE
+   ========================================================================== */
+:root{
+  --cyan:#00f0ff; --mag:#ff00a0; --gold:#ffd700; --grn:#39ff14;
+  --bg:#05070c; --panel:rgba(6,10,20,.86);
+  --tx:#cfe9ff; --dim:#5d7f96;
+}
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{width:100%;height:100%;overflow:hidden;background:var(--bg)}
+body{
+  color:var(--tx);font-family:"Courier New",ui-monospace,Menlo,monospace;
+  text-transform:uppercase;letter-spacing:.12em;font-size:13px;
+  -webkit-user-select:none;user-select:none;touch-action:none;
+  overscroll-behavior:none;
+}
+
+/* ==========================================================================
+   LAYERS
+   ========================================================================== */
+/* z0 — your webcam is the whole background */
+#cam{
+  position:fixed;inset:0;width:100%;height:100%;object-fit:cover;
+  z-index:0;transform:scaleX(-1);pointer-events:none;background:#000;
+}
+body.noflip #cam{transform:none}
+/* z1 — drawing + particles + effects + cursor */
+#fx{position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;display:block}
+/* z100 — UI overlay */
+#ui{position:fixed;inset:0;z-index:100;pointer-events:none}
+#ui>*{pointer-events:auto}
+
+/* ==========================================================================
+   HAMBURGER + MINIMAL INDICATORS
+   ========================================================================== */
+#burger{
+  position:fixed;top:14px;left:14px;z-index:120;width:48px;height:48px;border-radius:12px;
+  border:1px solid rgba(0,240,255,.5);background:rgba(6,10,20,.7);color:var(--cyan);
+  font-size:22px;cursor:pointer;box-shadow:0 0 14px rgba(0,240,255,.25);
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  transition:opacity .4s,transform .15s;
+}
+#burger:active{transform:scale(.94)}
+#color-ind{
+  position:fixed;bottom:16px;left:16px;z-index:120;width:34px;height:34px;border-radius:50%;
+  border:2px solid rgba(255,255,255,.55);box-shadow:0 0 16px currentColor;
+  transition:opacity .4s;pointer-events:none;
+}
+#size-ind{
+  position:fixed;bottom:16px;right:16px;z-index:120;min-width:66px;height:40px;border-radius:10px;
+  display:flex;align-items:center;justify-content:center;gap:8px;
+  background:rgba(6,10,20,.66);border:1px solid rgba(0,240,255,.35);
+  color:var(--cyan);font-size:12px;letter-spacing:.1em;transition:opacity .4s;pointer-events:none;
+}
+#size-ind .dot{width:12px;height:12px;border-radius:50%;background:var(--cyan);box-shadow:0 0 8px var(--cyan);flex:none}
+
+/* while actively drawing, the chrome fades so you can see your stroke */
+body.drawing #burger,body.drawing #color-ind,body.drawing #size-ind{opacity:0;pointer-events:none}
+body.drawing #pip-wrap{opacity:.25}
+
+/* ==========================================================================
+   PIP — the ONLY place tracking is visualized
+   ========================================================================== */
+#pip-wrap{
+  position:fixed;bottom:16px;right:16px;z-index:110;width:150px;
+  border:1px solid rgba(0,240,255,.6);border-radius:10px;overflow:hidden;cursor:move;
+  background:#000;box-shadow:0 0 20px rgba(0,240,255,.4);
+  transition:opacity .4s;display:none;
+}
+#pip-wrap.on{display:block}
+#pip{width:100%;height:auto;display:block;transform:scaleX(-1);background:#000}
+body.noflip #pip{transform:none}
+#pip-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#pip-tag{position:absolute;bottom:2px;left:5px;font-size:9px;color:var(--cyan);letter-spacing:.18em;
+  text-shadow:0 0 6px rgba(0,240,255,.9);pointer-events:none}
+#pip-size{position:absolute;top:2px;right:22px;width:18px;height:18px;border-radius:50%;
+  border:1px solid rgba(0,240,255,.7);background:rgba(5,5,12,.8);color:var(--cyan);font-size:10px;cursor:pointer;display:none}
+#pip-x{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;
+  border:1px solid rgba(255,0,160,.8);background:rgba(5,5,12,.8);color:var(--mag);font-size:10px;cursor:pointer;display:none}
+#pip-wrap:hover #pip-x,#pip-wrap:hover #pip-size{display:block}
+#pip-wrap.size-m{width:210px}
+#pip-wrap.size-l{width:300px}
+
+/* ==========================================================================
+   CHEAT SHEET + TOASTS
+   ========================================================================== */
+#cheat{
+  position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:130;
+  background:rgba(6,10,20,.88);border:1px solid rgba(0,240,255,.4);border-radius:14px;
+  padding:18px 24px;text-align:center;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+  box-shadow:0 0 40px rgba(0,240,255,.25);opacity:0;pointer-events:none;transition:opacity .5s;
+  max-width:88vw;
+}
+#cheat.show{opacity:1}
+#cheat h1{font-size:15px;color:var(--cyan);letter-spacing:.35em;text-shadow:0 0 12px var(--cyan);margin-bottom:10px}
+#cheat .row{display:flex;justify-content:space-between;gap:24px;font-size:12px;margin:5px 0;letter-spacing:.12em}
+#cheat .row b{color:var(--gold);font-weight:normal}
+#toast{
+  position:fixed;bottom:64px;left:50%;transform:translateX(-50%);z-index:130;
+  background:rgba(6,10,20,.85);border:1px solid rgba(255,215,0,.5);border-radius:8px;
+  padding:8px 16px;color:var(--gold);font-size:14px;letter-spacing:.18em;opacity:0;
+  transition:opacity .25s;pointer-events:none;white-space:nowrap;
+}
+#toast.show{opacity:1}
+
+/* ==========================================================================
+   CAMERA DENIED OVERLAY
+   ========================================================================== */
+#denied{
+  position:fixed;inset:0;z-index:200;background:var(--bg);
+  display:none;flex-direction:column;align-items:center;justify-content:center;gap:22px;text-align:center;
+}
+#denied.show{display:flex}
+#denied h1{font-size:20px;color:var(--cyan);letter-spacing:.4em;text-shadow:0 0 14px var(--cyan)}
+#denied p{font-size:13px;color:var(--dim);max-width:300px;line-height:1.8}
+#denied button{
+  min-height:60px;min-width:220px;border:1px solid rgba(0,240,255,.7);border-radius:12px;
+  background:rgba(0,240,255,.12);color:var(--cyan);font:inherit;font-size:15px;letter-spacing:.2em;
+  cursor:pointer;box-shadow:0 0 18px rgba(0,240,255,.4);text-shadow:0 0 8px rgba(0,240,255,.8);
+}
+#loading{
+  position:fixed;inset:0;z-index:190;background:var(--bg);display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:16px;
+}
+#loading .spinner{width:34px;height:34px;border:3px solid rgba(0,240,255,.2);border-top-color:var(--cyan);
+  border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+#loading span{font-size:13px;color:var(--dim);letter-spacing:.25em}
+#loading.hide{display:none}
+
+/* ==========================================================================
+   THE BIG DRAWER — one scrollable menu with everything
+   ========================================================================== */
+#drawer{
+  position:fixed;top:0;left:0;bottom:0;width:300px;z-index:110;
+  background:var(--panel);backdrop-filter:blur(16px) saturate(1.3);
+  -webkit-backdrop-filter:blur(16px) saturate(1.3);
+  border-right:1px solid rgba(0,240,255,.2);box-shadow:24px 0 60px rgba(0,0,0,.5);
+  transform:translateX(-104%);transition:transform .3s cubic-bezier(.2,.8,.2,1);
+  display:flex;flex-direction:column;overflow:hidden;
+}
+#drawer.open{transform:none}
+#drawer-head{
+  flex:none;display:flex;align-items:center;justify-content:space-between;
+  padding:14px 16px;border-bottom:1px solid rgba(0,240,255,.15);
+}
+#drawer-head h1{font-size:14px;color:var(--cyan);letter-spacing:.3em;text-shadow:0 0 10px var(--cyan)}
+#drawer-head button{
+  width:40px;height:40px;border-radius:10px;border:1px solid rgba(255,0,160,.6);
+  background:rgba(255,0,160,.08);color:var(--mag);font-size:15px;cursor:pointer;
+}
+#drawer-body{flex:1;overflow-y:auto;padding:8px 14px 40px;-webkit-overflow-scrolling:touch}
+#drawer-body::-webkit-scrollbar{width:5px}
+#drawer-body::-webkit-scrollbar-thumb{background:rgba(0,240,255,.3);border-radius:3px}
+.cat{font-size:12px;color:var(--mag);letter-spacing:.3em;margin:16px 0 8px;text-shadow:0 0 8px rgba(255,0,160,.6)}
+.cat:first-child{margin-top:6px}
+.ctrl{
+  display:flex;align-items:center;gap:10px;width:100%;min-height:44px;margin:5px 0;padding:8px 12px;
+  border:1px solid rgba(0,240,255,.22);border-radius:10px;background:rgba(8,14,26,.55);
+  color:#9fd8ee;font:inherit;font-size:12px;letter-spacing:.12em;cursor:pointer;text-align:left;
+  transition:border-color .12s,background .12s,box-shadow .12s,transform .08s;
+}
+.ctrl:hover{border-color:rgba(0,240,255,.55)}
+.ctrl.on{background:rgba(57,255,20,.12);border-color:var(--grn);color:var(--grn);box-shadow:0 0 10px rgba(57,255,20,.35)}
+.ctrl.hover{border-color:var(--gold);background:rgba(255,215,0,.10);box-shadow:0 0 14px rgba(255,215,0,.4);transform:scale(1.02)}
+.ctrl.hover.on{border-color:var(--gold);box-shadow:0 0 14px rgba(255,215,0,.5)}
+.ctrl .lbl{flex:1}
+.ctrl .val{color:var(--gold);font-size:12px;min-width:34px;text-align:right}
+.ctrl input[type=range]{flex:1;accent-color:var(--cyan);height:18px}
+.ctrl input[type=range]::-webkit-slider-thumb{width:20px;height:20px}
+/* color swatches */
+#pal-row{display:flex;flex-wrap:wrap;gap:8px;margin:5px 0}
+.swatch{width:38px;height:38px;border-radius:50%;border:2px solid rgba(255,255,255,.25);cursor:pointer;
+  box-shadow:inset 0 0 8px rgba(0,0,0,.4);transition:transform .1s,box-shadow .1s}
+.swatch:hover{transform:scale(1.1)}
+.swatch.sel{border-color:#fff;box-shadow:0 0 14px currentColor;transform:scale(1.12)}
+.ctrl .hint{font-size:10px;color:var(--dim);letter-spacing:.1em}
+
+/* ==========================================================================
+   RESPONSIVE — phone
+   ========================================================================== */
+@media (max-width:768px){
+  body{font-size:16px}
+  #burger{width:60px;height:60px;font-size:26px;border-radius:14px}
+  #drawer{width:80vw;max-width:340px}
+  #drawer-body{padding:8px 16px 60px}
+  .ctrl{min-height:60px;font-size:15px;border-radius:12px;padding:10px 14px}
+  .cat{font-size:14px}
+  #color-ind{width:44px;height:44px;bottom:18px;left:18px}
+  #size-ind{min-height:52px;font-size:15px;bottom:18px;right:18px;padding:0 14px}
+  #pip-wrap{width:120px;bottom:18px;right:18px}
+  #cheat h1{font-size:18px}
+  #cheat .row{font-size:14px}
+}
+/* landscape phones: full-height sidebar */
+@media (max-width:768px) and (orientation:landscape){
+  #drawer{width:min(340px,64vw)}
+}
+</style>
+</head>
+<body>
+
+<!-- ============ LAYER 0: YOUR FACE ============ -->
+<video id="cam" autoplay playsinline muted></video>
+
+<!-- ============ LAYER 1: DRAWING + PARTICLES + EFFECTS + CURSOR ============ -->
+<canvas id="fx"></canvas>
+
+<!-- ============ LAYER 100: UI ============ -->
+<div id="ui">
+  <button id="burger" title="MENU (double pinch)">☰</button>
+  <div id="color-ind"></div>
+  <div id="size-ind"><span class="dot"></span><span id="size-val">12</span></div>
+
+  <!-- PIP: the only place you see tracking -->
+  <div id="pip-wrap" class="size-s">
+    <video id="pip" autoplay playsinline muted></video>
+    <canvas id="pip-canvas"></canvas>
+    <span id="pip-tag">TRACKING</span>
+    <button id="pip-size">◻</button>
+    <button id="pip-x">✕</button>
+  </div>
+
+  <div id="cheat"></div>
+  <div id="toast"></div>
+
+  <!-- THE drawer -->
+  <div id="drawer">
+    <div id="drawer-head"><h1>MIRRORINK</h1><button id="drawer-close">✕</button></div>
+    <div id="drawer-body"></div>
+  </div>
+</div>
+
+<div id="loading"><div class="spinner"></div><span>STARTING CAMERA…</span></div>
+<div id="denied">
+  <h1>CAMERA NEEDED</h1>
+  <p>THIS APP DRAWS ON YOUR FACE — IT NEEDS YOUR WEBCAM.<br>ALLOW CAMERA ACCESS TO BEGIN.</p>
+  <button id="denied-retry">ENABLE CAMERA</button>
+</div>
+
+<script>
+'use strict';
+/* ==========================================================================
+   UTILITIES
+   ========================================================================== */
+const TAU=Math.PI*2;
+const $=id=>document.getElementById(id);
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const lerp=(a,b,t)=>a+(b-a)*t;
+const rand=(a=1,b)=>b===undefined?Math.random()*a:a+Math.random()*(b-a);
+const rgba=(r,g,b,a)=>'rgba('+r+','+g+','+b+','+a+')';
+function makeCanvas(w,h){const c=document.createElement('canvas');c.width=w|0;c.height=h|0;return c;}
+
+/* ==========================================================================
+   STATE
+   ========================================================================== */
+const PALETTE=[
+  {name:'CYAN',   c:'#00f0ff'},
+  {name:'MAGENTA',c:'#ff00a0'},
+  {name:'GOLD',   c:'#ffd700'},
+  {name:'GREEN',  c:'#39ff14'},
+  {name:'RED',    c:'#ff2d2d'},
+  {name:'BLUE',   c:'#3d7bff'},
+  {name:'WHITE',  c:'#ffffff'},
+  {name:'ORANGE', c:'#ff8c00'}
+];
+const S={
+  w:0,h:0,dpr:1,
+  // hand tracking
+  track:{x:0,y:0,visible:false,lm:null,score:0},  // raw (smoothed by lerp in loop)
+  tgt:null,                                       // latest detection (screen px)
+  sx:0,sy:0,                                      // smoothed cursor
+  trackScoreFade:0,time:0,pinchStart:0,
+  pinch:false,held:false,lastPinchT:0,doubleArmed:false,
+  swipeT:0,
+  // drawing
+  color:0,size:12,opacity:1,erase:false,
+  strokes:[],cur:null,
+  // options
+  particles:false,pCount:600,glow:false,glowAmt:0.5,
+  bloom:false,bloomAmt:0.5,chroma:false,grain:false,vignette:true,
+  flip:true,brightness:1,contrast:1,sat:1.15,
+  drawerOpen:false,
+  drawing:false,
+  camOn:false,
+  fpsHist:[],
+  hoverEl:null,
+  pinchRing:0
+};
+const ink=makeCanvas(2,2);const ictx=ink.getContext('2d');
+const fx=$('fx');const fctx=fx.getContext('2d');
+const noiseTex=makeCanvas(96,96); // grain texture
+(function(){
+  const g=noiseTex.getContext('2d');
+  const d=g.createImageData(96,96);
+  for(let i=0;i<d.data.length;i+=4){const v=(Math.random()*255)|0;d.data[i]=v;d.data[i+1]=v;d.data[i+2]=v;d.data[i+3]=26;}
+  g.putImageData(d,0,0);
+})();
+const vign=makeCanvas(8,8); // vignette texture (tiny, stretched)
+(function(){
+  const g=vign.getContext('2d');
+  const gr=g.createRadialGradient(4,4,1.5,4,4,5.6);
+  gr.addColorStop(0,'rgba(0,0,0,0)');
+  gr.addColorStop(1,'rgba(0,0,0,0.5)');
+  g.fillStyle=gr;g.fillRect(0,0,8,8);
+})();
+
+/* ==========================================================================
+   CAMERA
+   ========================================================================== */
+const cam=$('cam'),pip=$('pip');
+async function requestCamera(){
+  $('loading').classList.remove('hide');
+  $('denied').classList.remove('show');
+  try{
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('no getUserMedia');
+    const stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'user'},audio:false});
+    cam.srcObject=stream;await cam.play().catch(()=>{});
+    pip.srcObject=stream;await pip.play().catch(()=>{});
+    S.camOn=true;
+    $('loading').classList.add('hide');
+    showCheat();
+    loadDrawings();
+  }catch(err){
+    $('loading').classList.add('hide');
+    $('denied').classList.add('show');
+  }
+}
+$('denied-retry').onclick=requestCamera;
+requestCamera();
+
+/* ==========================================================================
+   MEDIAPIPE HANDS — loaded from jsDelivr with version fallbacks
+   ========================================================================== */
+const MP_VERSIONS=['0.10.22','0.10.14','0.10.3'];
+const HAND_MODEL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+let handLandmarker=null;
+
+async function loadMediaPipe(){
+  let mod=null,ver=null;
+  for(const v of MP_VERSIONS){
+    try{mod=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@'+v);ver=v;break;}catch(e){}
+  }
+  if(!mod)throw new Error('mediapipe cdn unreachable');
+  const m=mod.FilesetResolver?mod:mod.default;
+  const fileset=await m.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@'+ver+'/wasm');
+  handLandmarker=await m.HandLandmarker.createFromOptions(fileset,{
+    baseOptions:{modelAssetPath:HAND_MODEL,delegate:'CPU'},
+    runningMode:'VIDEO',numHands:1
+  });
+}
+
+/* ---- map a normalized landmark to screen px, honoring the cover-crop ---- */
+const crop={x0:0,x1:1,y0:0,y1:1};
+function updateCrop(){
+  const vw=cam.videoWidth||1,vh=cam.videoHeight||1;
+  const sw=S.w,sh=S.h;
+  const va=vw/vh,sa=sw/sh;
+  if(va>sa){ // video wider than screen -> crop left/right
+    const vis=sa/va;
+    crop.x0=(1-vis)/2;crop.x1=1-crop.x0;crop.y0=0;crop.y1=1;
+  }else{ // screen wider -> crop top/bottom
+    const vis=va/sa;
+    crop.y0=(1-vis)/2;crop.y1=1-crop.y0;crop.x0=0;crop.x1=1;
+  }
+}
+function mapX(nx){
+  const u=(nx-crop.x0)/(crop.x1-crop.x0); // 0..1 across the visible video
+  return S.flip?(1-u)*S.w:u*S.w;           // mirrored display = flip x
+}
+function mapY(ny){return (ny-crop.y0)/(crop.y1-crop.y0)*S.h;}
+
+/* ---- tracking loop: runs at MediaPipe's own pace, writes targets only ---- */
+let detectBusy=false;
+async function detectLoop(){
+  if(detectBusy){setTimeout(detectLoop,33);return;}
+  if(!handLandmarker||cam.readyState<2||!S.camOn){setTimeout(detectLoop,100);return;}
+  detectBusy=true;
+  try{
+    const res=handLandmarker.detectForVideo(cam,performance.now());
+    if(res.landmarks&&res.landmarks.length){
+      const lm=res.landmarks[0];
+      S.tgt={x:mapX(lm[8].x),y:mapY(lm[8].y),lm,visible:true,score:(res.handedness&&res.handedness[0]&&res.handedness[0][0])?res.handedness[0][0].score:1};
+    }else{
+      S.tgt={...S.tgt,visible:false,prevX:undefined,prevY:undefined};
+      pinchPrev=false;S.pinch=false;G.open=0;G.fist=0;G.pinch=0;
+    }
+    recognize(S.tgt);
+  }catch(e){}
+  detectBusy=false;
+  setTimeout(detectLoop,33); // ~30fps
+}
+
+/* ==========================================================================
+   GESTURE RECOGNITION — hysteresis so nothing flaps
+   ========================================================================== */
+const G={open:0,fist:0,pinch:0}; // stability counters
+function hold(name,cond){
+  const k=name==='open'?'open':(name==='fist'?'fist':'pinch');
+  G[k]=cond?Math.min(3,G[k]+1):Math.max(0,G[k]-1);
+  return G[k]>=2;
+}
+let pinchPrev=false,doublePinchT=0,swipeCool=0;
+function recognize(t){
+  if(!t||!t.visible||!t.lm)return;
+  if(!t.lm.length||t.lm.length<21)return; // require a full 21-point landmark set
+  const lm=t.lm;
+  const d=(a,b)=>Math.hypot(lm[a].x-lm[b].x,lm[a].y-lm[b].y);
+  const wrist=lm[0];
+  const tips=[8,12,16,20].map(i=>Math.hypot(lm[i].x-wrist.x,lm[i].y-wrist.y));
+  const open=hold('open',(tips[0]+tips[1]+tips[2]+tips[3])/4>0.14);
+  const fist=hold('fist',(tips[0]+tips[1]+tips[2]+tips[3])/4<0.075);
+  const pinch=hold('pinch',d(4,8)<0.05);
+  S.pinch=pinch;
+  if(pinch&&S.pinchStart===0)S.pinchStart=performance.now();
+  if(!pinch)S.pinchStart=0;
+  // brush size from hand height (raise hand = bigger brush)
+  if(!S.drawerOpen)S.size=Math.round(lerp(6,56,1-clamp(t.y/S.h,0,1)));
+  // pinch edge
+  if(pinch&&!pinchPrev){
+    const now=performance.now();
+    if(!S.drawerOpen&&now-doublePinchT<700){
+      // double pinch (drawer closed) -> toggle the menu
+      toggleDrawer();
+      doublePinchT=0;
+      toast('MENU');
+    }else{
+      if(!S.drawerOpen)doublePinchT=now; // arm the double-pinch
+      if(S.drawerOpen)pinchClick();      // drawer open = single pinch clicks
+    }
+  }
+  pinchPrev=pinch;
+  // fast horizontal motion: drawer open -> swipe left closes it;
+  // drawer closed -> swipe changes color
+  if(t.prevX!==undefined&&performance.now()-swipeCool>450){
+    const dx=t.x-t.prevX;
+    const dy=Math.abs(t.y-(t.prevY!==undefined?t.prevY:t.y));
+    if(Math.abs(dx)>S.w*0.16&&dy<Math.abs(dx)*0.7){
+      swipeCool=performance.now();
+      if(S.drawerOpen&&dx<0){toggleDrawer();toast('MENU CLOSED');}
+      else if(!S.drawerOpen&&Math.abs(dx)>S.w*0.28)cycleColor(dx<0?-1:1);
+    }
+  }
+  t.prevX=t.x;t.prevY=t.y;
+}
+
+function pinchClick(){
+  const el=hoverElAt(S.sx,S.sy);
+  if(el&&el.click){
+    el.click();
+    ripple(S.sx,S.sy);
+    toast(el.dataset.name||'TAP');
+  }else{
+    toast('NO TARGET');
+  }
+}
+/* ==========================================================================
+   DRAWING ENGINE — vector strokes, live paint, smooth replay
+   ========================================================================== */
+function beginStroke(x,y){
+  if(S.drawerOpen)return;
+  const eraseNow=S.erase||(G.fist>=1&&S.track.visible);
+  const m=eraseNow?'erase':'draw';
+  S.cur={mode:m,color:S.color,size:S.size*(eraseNow?2.4:1),opacity:S.opacity,pts:[[x,y]]};
+  const c=ictx;
+  c.setTransform(S.dpr,0,0,S.dpr,0,0);
+  c.globalCompositeOperation=m==='erase'?'destination-out':'source-over';
+  c.globalAlpha=m==='erase'?1:S.opacity;
+  c.lineWidth=S.cur.size;c.lineCap='round';c.lineJoin='round';
+  if(m==='draw'){
+    const col=PALETTE[S.color].c;
+    c.strokeStyle=col;
+    if(S.glow)c.shadowColor=col,c.shadowBlur=14;
+  }else{c.strokeStyle='rgba(0,0,0,1)';c.shadowBlur=0;}
+  c.beginPath();c.moveTo(x,y);
+  document.body.classList.add('drawing');
+  S.drawing=true;
+}
+function addStroke(x,y){
+  if(!S.cur)return;
+  const p=S.cur.pts,last=p[p.length-1];
+  if(Math.hypot(x-last[0],y-last[1])<2.5)return;
+  p.push([x,y]);
+  const c=ictx;
+  c.lineTo(x,y);c.stroke();
+  c.beginPath();c.moveTo(x,y);
+  if(p.length>3000){endStroke();beginStroke(x,y);}
+}
+function endStroke(){
+  if(!S.cur)return;
+  if(S.cur.pts.length>1)S.strokes.push(S.cur);
+  S.cur=null;
+  saveDrawingsDebounced();
+  clearTimeout(endStroke._t);
+  endStroke._t=setTimeout(()=>{document.body.classList.remove('drawing');S.drawing=false;},2000);
+}
+function replayStrokes(){
+  ictx.setTransform(S.dpr,0,0,S.dpr,0,0);
+  ictx.globalCompositeOperation='source-over';
+  ictx.clearRect(0,0,ink.width,ink.height);
+  for(const st of S.strokes)drawStrokeSmooth(st);
+}
+function drawStrokeSmooth(st){
+  const pts=st.pts;
+  if(pts.length<2)return;
+  const c=ictx;
+  c.globalCompositeOperation=st.mode==='erase'?'destination-out':'source-over';
+  c.globalAlpha=st.mode==='erase'?1:(st.opacity===undefined?1:st.opacity);
+  c.lineWidth=st.size;c.lineCap='round';c.lineJoin='round';
+  if(st.mode==='draw'){
+    const col=PALETTE[st.color].c;
+    c.strokeStyle=col;
+    if(S.glow)c.shadowColor=col,c.shadowBlur=14;
+    else c.shadowBlur=0;
+  }else{c.strokeStyle='rgba(0,0,0,1)';c.shadowBlur=0;}
+  // midpoint quadratic smoothing for silky lines
+  c.beginPath();
+  c.moveTo(pts[0][0],pts[0][1]);
+  for(let i=1;i<pts.length-1;i++){
+    const mx=(pts[i][0]+pts[i+1][0])/2,my=(pts[i][1]+pts[i+1][1])/2;
+    c.quadraticCurveTo(pts[i][0],pts[i][1],mx,my);
+  }
+  c.lineTo(pts[pts.length-1][0],pts[pts.length-1][1]);
+  c.stroke();
+  c.shadowBlur=0;
+}
+function undo(){
+  if(!S.strokes.length){toast('NOTHING TO UNDO');return;}
+  S.strokes.pop();replayStrokes();saveDrawings();toast('UNDO');
+}
+function clearAll(){
+  S.strokes.length=0;replayStrokes();saveDrawings();toast('CLEARED');
+}
+function cycleColor(dir){
+  S.color=(S.color+dir+PALETTE.length)%PALETTE.length;
+  paintIndicators();
+  toast(PALETTE[S.color].name);
+}
+
+/* ==========================================================================
+   PERSISTENCE + EXPORT
+   ========================================================================== */
+const LS_KEY='mirrorink.v1';
+let saveTimer=null;
+function saveDrawings(){try{localStorage.setItem(LS_KEY,JSON.stringify({strokes:S.strokes}));}catch(e){}}
+function saveDrawingsDebounced(){clearTimeout(saveTimer);saveTimer=setTimeout(saveDrawings,400);}
+function loadDrawings(){
+  try{
+    const raw=localStorage.getItem(LS_KEY);
+    if(raw){
+      const d=JSON.parse(raw);
+      if(d.strokes&&d.strokes.length){S.strokes=d.strokes;replayStrokes();}
+    }
+  }catch(e){}
+}
+function exportPNG(){
+  if(!S.camOn||!cam.videoWidth){toast('CAMERA NOT READY');return;}
+  const out=makeCanvas(S.w*S.dpr,S.h*S.dpr);
+  const c=out.getContext('2d');
+  c.setTransform(S.dpr,0,0,S.dpr,0,0);
+  c.filter='brightness('+S.brightness+') contrast('+S.contrast+') saturate('+S.sat+')';
+  if(S.flip){c.translate(S.w,0);c.scale(-1,1);}
+  // same cover-crop as the live view
+  const vw=cam.videoWidth||1,vh=cam.videoHeight||1;
+  const va=vw/vh,sa=S.w/S.h;
+  let dw=S.w,dh=S.h;
+  if(va>sa){dh=S.h;dw=S.h*va;}else{dw=S.w;dh=S.w/va;}
+  c.drawImage(cam,(S.w-dw)/2,(S.h-dh)/2,dw,dh);
+  c.filter='none';
+  c.drawImage(ink,0,0,S.w,S.h);
+  const a=document.createElement('a');
+  a.download='mirrorink-'+Date.now()+'.png';
+  a.href=out.toDataURL('image/png');
+  a.click();
+  toast('PNG SAVED');
+}
+
+/* ==========================================================================
+   OPTIONAL PARTICLES — smoke that flows around the strokes
+   ========================================================================== */
+const P_MAX=1400;
+const px=new Float32Array(P_MAX),py=new Float32Array(P_MAX),pvx=new Float32Array(P_MAX),pvy=new Float32Array(P_MAX);
+const pa=new Float32Array(P_MAX),pLife=new Float32Array(P_MAX),pMax=new Float32Array(P_MAX);
+let pTop=0,inkTrail=[];
+function spawnParticles(dt){
+  if(!S.particles)return;
+  const budget=Math.min(S.pCount,800)*dt*4;
+  let n=(budget|0);
+  // spawn from the tip of recent strokes
+  const strokes=S.strokes;
+  for(let s=strokes.length-1;s>=0&&n>0;s--){
+    const st=strokes[s];if(st.mode!=='draw')continue;
+    const pts=st.pts;
+    for(let i=pts.length-1;i>=0&&n>0;i-=3){
+      const id=pTop++;if(id>=P_MAX)break;
+      const jitter=7;
+      px[id]=pts[i][0]+rand(-jitter,jitter);py[id]=pts[i][1]+rand(-jitter,jitter);
+      pvx[id]=rand(-14,14);pvy[id]=rand(-22,-4);
+      pLife[id]=1e-4;pMax[id]=rand(1.6,3.4); // tiny non-zero so update advances it
+      pa[id]=rand(0.12,0.3);
+      n--;
+    }
+    if(n<=0)break;
+  }
+  if(pTop>=P_MAX)pTop=0;
+}
+function updateParticles(dt){
+  if(!S.particles)return;
+  const t=S.time;
+  for(let i=0;i<P_MAX;i++){
+    if(pLife[i]<=0)continue;
+    pLife[i]+=dt;
+    if(pLife[i]>pMax[i]){pLife[i]=0;continue;}
+    // curl-ish noise drift
+    const a=t*0.8+py[i]*0.003;
+    pvx[i]+=Math.cos(a)*12*dt;pvx[i]*=0.985;
+    pvy[i]+=Math.sin(a*1.3)*10*dt;pvy[i]*=0.982;
+    px[i]+=pvx[i]*dt;py[i]+=pvy[i]*dt;
+  }
+}
+function drawParticles(c){
+  if(!S.particles)return;
+  c.globalCompositeOperation='lighter';
+  for(let i=0;i<P_MAX;i++){
+    if(pLife[i]<=0)continue;
+    const f=1-pLife[i]/pMax[i];
+    const hue=(S.color+PALETTE.length)*0.08;
+    const col=PALETTE[Math.min(PALETTE.length-1,(S.color+2)%PALETTE.length)];
+    c.globalAlpha=pa[i]*f;
+    c.fillStyle=col.c;
+    const r=1.4+f*1.6;
+    c.fillRect(px[i]-r,py[i]-r,r*2,r*2);
+  }
+  c.globalAlpha=1;c.globalCompositeOperation='source-over';
+}
+
+/* ==========================================================================
+   COMPOSITE — video + ink(+fx) + particles + cursor
+   ========================================================================== */
+let S_TIME=0;
+function composite(){
+  const c=fctx,W=S.w,H=S.h;
+  c.setTransform(S.dpr,0,0,S.dpr,0,0);
+  c.globalCompositeOperation='source-over';c.globalAlpha=1;
+  c.clearRect(0,0,W,H);
+  // 1. webcam, cover-cropped + mirrored + camera filters
+  if(S.camOn&&cam.readyState>=2&&cam.videoWidth>0){
+    c.filter='brightness('+S.brightness+') contrast('+S.contrast+') saturate('+S.sat+')';
+    if(S.flip){c.translate(W,0);c.scale(-1,1);}
+    const vw=cam.videoWidth,vh=cam.videoHeight;
+    const va=vw/vh,sa=W/H;
+    let dw=W,dh=H;
+    if(va>sa){dh=H;dw=H*va;}else{dw=W;dh=W/va;}
+    c.drawImage(cam,(W-dw)/2,(H-dh)/2,dw,dh);
+    c.setTransform(S.dpr,0,0,S.dpr,0,0);
+    c.filter='none';
+  }
+  // 2. ink — with optional chroma split + bloom + glow
+  if(S.chroma){
+    c.globalCompositeOperation='lighter';
+    c.globalAlpha=0.5;
+    c.drawImage(ink,2,0);
+    c.drawImage(ink,-2,0);
+    c.globalAlpha=1;c.globalCompositeOperation='source-over';
+  }
+  if(S.glow){
+    c.filter='blur('+(4+10*S.glowAmt)+'px)';
+    c.globalAlpha=0.55*S.glowAmt;
+    c.drawImage(ink,0,0);
+    c.filter='none';c.globalAlpha=1;
+  }
+  c.drawImage(ink,0,0);
+  if(S.bloom){
+    c.globalCompositeOperation='lighter';
+    c.filter='blur(10px)';
+    c.globalAlpha=0.35*S.bloomAmt;
+    c.drawImage(ink,0,0);
+    c.filter='none';c.globalAlpha=1;c.globalCompositeOperation='source-over';
+  }
+  // 3. particles — smoke that rises off the lines
+  spawnParticles(1/60);
+  updateParticles(1/60);
+  drawParticles(c);
+  // 4. vignette + grain
+  if(S.vignette)c.drawImage(vign,0,0,W,H);
+  if(S.grain){
+    c.globalAlpha=1;
+    c.drawImage(noiseTex,(Math.random()*32)|0,(Math.random()*32)|0,W,H);
+  }
+  // 5. cursor
+  drawCursor(c);
+}
+
+/* ==========================================================================
+   CURSOR — hard-lerped glowing finger pointer
+   ========================================================================== */
+function drawCursor(c){
+  if(!S.track.visible&&S.trackScoreFade<0.02)return;
+  const x=S.sx,y=S.sy;
+  const r=clamp(Math.min(S.w,S.h)*0.021,13,22);
+  // pinch loading ring (0.3s) while held
+  const p=S.pinch?Math.min(1,(performance.now()-S.pinchStart)/300):0;
+  if(p>0){
+    c.strokeStyle=rgba(57,255,20,0.9);
+    c.lineWidth=2.5;
+    c.beginPath();c.arc(x,y,r+10,-Math.PI/2,-Math.PI/2+p*TAU);c.stroke();
+  }
+  c.globalCompositeOperation='lighter';
+  c.shadowColor='rgba(0,240,255,1)';c.shadowBlur=14;
+  c.fillStyle='rgba(0,240,255,0.95)';
+  c.beginPath();c.arc(x,y,r*0.42,0,TAU);c.fill();
+  c.shadowBlur=0;
+  c.globalCompositeOperation='source-over';
+  c.strokeStyle=rgba(255,215,0,0.6+0.3*Math.sin(S_TIME*5));
+  c.lineWidth=1.6;
+  c.beginPath();c.arc(x,y,r,0,TAU);c.stroke();
+}
+
+/* ==========================================================================
+   MAIN LOOP — 60fps render, cursor lerped hard between detections
+   ========================================================================== */
+function frame(t){
+  requestAnimationFrame(frame);
+  S_TIME=t/1000;S.time=t/1000;
+  // hard smoothing: ~14/sec exponential — glides, never jitters
+  const k=1-Math.exp(-1/60*14);
+  if(S.tgt&&S.tgt.visible){
+    S.sx+= (S.tgt.x-S.sx)*k;
+    S.sy+= (S.tgt.y-S.sy)*k;
+    S.track.visible=true;
+  }else{
+    S.sx+=(S.w/2-S.sx)*k*0.2;
+    S.sy+=(S.h*0.35-S.sy)*k*0.2;
+  }
+  S.trackScoreFade=S.track.visible?Math.min(1,S.trackScoreFade+0.1):Math.max(0,S.trackScoreFade-0.05);
+  composite();
+  drawPIP();
+  // hand-driven drawing
+  if(S.track.visible&&!S.drawerOpen&&!S.pinch&&S.trackScoreFade>0.5){
+    if(G.open>=1){if(!S.cur)beginStroke(S.sx,S.sy);else addStroke(S.sx,S.sy);}
+    else endStroke();
+  }else endStroke();
+  // drawer hand interaction
+  if(S.drawerOpen)handDrawer();
+}
+requestAnimationFrame(frame);
+
+/* ==========================================================================
+   PIP — webcam + hand landmarks (the only tracking visualization)
+   ========================================================================== */
+const pipCanvas=$('pip-canvas');
+function drawPIP(){
+  const wrap=$('pip-wrap');
+  if(!wrap.classList.contains('on'))return;
+  const pc=pipCanvas.getContext('2d');
+  const w=wrap.clientWidth,h=wrap.clientHeight;
+  if(!w||!h)return;
+  if(pipCanvas.width!==w)pipCanvas.width=w;
+  if(pipCanvas.height!==h)pipCanvas.height=h;
+  pc.clearRect(0,0,w,h);
+  if(!S.tgt||!S.tgt.lm)return;
+  const lm=S.tgt.lm;
+  // the PIP shows the FULL frame (no crop) — map directly, mirrored like the video
+  const pw=w,ph=h;
+  const toX=nx=>S.flip?(1-nx)*pw:nx*pw;
+  const toY=ny=>ny*ph;
+  pc.globalCompositeOperation='lighter';
+  pc.lineWidth=1.4;
+  pc.strokeStyle='rgba(0,240,255,0.9)';
+  const LINKS=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+  for(const [a,b] of LINKS){
+    if(!lm[a]||!lm[b])continue; // sparse/incomplete landmark set — never crash the loop
+    pc.beginPath();
+    pc.moveTo(toX(lm[a].x),toY(lm[a].y));
+    pc.lineTo(toX(lm[b].x),toY(lm[b].y));
+    pc.stroke();
+  }
+  pc.fillStyle='rgba(255,255,255,0.95)';
+  for(let i=0;i<21;i++){if(!lm[i])continue;pc.beginPath();pc.arc(toX(lm[i].x),toY(lm[i].y),2,0,TAU);pc.fill();}
+  // brush-size dot at the fingertip
+  pc.fillStyle=PALETTE[S.color].c;
+  pc.beginPath();pc.arc(toX(lm[8].x),toY(lm[8].y),clamp(S.size/2,3,14),0,TAU);pc.fill();
+  pc.globalCompositeOperation='source-over';
+}
+
+/* ==========================================================================
+   DRAWER — hand-interactive: hover, pinch-click, drag-scroll, swipe-close
+   ========================================================================== */
+function toggleDrawer(){
+  S.drawerOpen=!S.drawerOpen;
+  $('drawer').classList.toggle('open',S.drawerOpen);
+  if(S.drawerOpen)endStroke();
+}
+$('burger').onclick=toggleDrawer;
+$('drawer-close').onclick=()=>toggleDrawer();
+
+function hoverElAt(x,y){
+  const el=document.elementFromPoint(x,y);
+  return el?el.closest('.ctrl'):null;
+}
+function handDrawer(){
+  const d=$('drawer').getBoundingClientRect();
+  if(!S.track.visible)return;
+  const cx=S.sx,cy=S.sy;
+  // hover highlight
+  const hit=(cx>d.left&&cx<d.right&&cy>d.top&&cy<d.bottom);
+  const target=hit?hoverElAt(cx,cy):null;
+  if(target!==S.hoverEl){
+    if(S.hoverEl)S.hoverEl.classList.remove('hover');
+    S.hoverEl=target;
+    if(S.hoverEl)S.hoverEl.classList.add('hover');
+  }
+  // drag-scroll with an open hand inside the panel
+  if(hit&&!S.pinch&&G.open>=2&&S.track.visible){
+    if(S._lastScrollY===undefined)S._lastScrollY=cy;
+    const dy=cy-S._lastScrollY;
+    if(Math.abs(dy)>1)$('drawer-body').scrollTop+=dy*2.2;
+  }else S._lastScrollY=undefined;
+}
+
+/* click feedback — ripple + brief highlight on the pressed control */
+function ripple(x,y){
+  const el=hoverElAt(x,y);
+  if(el){
+    el.classList.add('hover');
+    setTimeout(()=>el.classList.remove('hover'),350);
+  }
+}
+
+/* ==========================================================================
+   UI — build the drawer, wire everything
+   ========================================================================== */
+function buildUI(){
+  const body=$('drawer-body');
+  let h='';
+  h+='<div class="cat">DRAWING</div>';
+  h+='<div id="pal-row">'+PALETTE.map((p,i)=>'<button class="swatch" data-i="'+i+'" style="background:'+p.c+';color:'+p.c+'" title="'+p.name+'"></button>').join('')+'</div>';
+  h+='<button class="ctrl" data-key="size" data-name="BRUSH SIZE"><span class="lbl">BRUSH SIZE</span><input type="range" min="4" max="60" step="1" value="12"><span class="val" id="v-size">12</span></button>';
+  h+='<button class="ctrl" data-key="opacity" data-name="OPACITY"><span class="lbl">OPACITY</span><input type="range" min="0.15" max="1" step="0.05" value="1"><span class="val" id="v-opacity">1.0</span></button>';
+  h+='<button class="ctrl toggle" data-key="erase" data-name="ERASE MODE"><span class="lbl">ERASE MODE</span><span class="val">OFF</span></button>';
+  h+='<div class="row-2"><button class="ctrl" data-act="undo">UNDO</button><button class="ctrl" data-act="clear">CLEAR ALL</button></div>';
+  h+='<div class="cat">VISUALS</div>';
+  h+='<button class="ctrl toggle" data-key="particles" data-name="PARTICLES"><span class="lbl">PARTICLES (SMOKE)</span><span class="val">OFF</span></button>';
+  h+='<button class="ctrl" data-key="pCount" data-name="PARTICLE COUNT"><span class="lbl">PARTICLE COUNT</span><input type="range" min="200" max="1200" step="50" value="600"><span class="val" id="v-pCount">600</span></button>';
+  h+='<button class="ctrl toggle" data-key="glow" data-name="DRAWING GLOW"><span class="lbl">DRAWING GLOW</span><span class="val">OFF</span></button>';
+  h+='<button class="ctrl" data-key="glowAmt" data-name="GLOW AMOUNT"><span class="lbl">GLOW AMOUNT</span><input type="range" min="0.1" max="1" step="0.05" value="0.5"><span class="val" id="v-glowAmt">0.5</span></button>';
+  h+='<div class="cat">EFFECTS</div>';
+  h+='<button class="ctrl toggle" data-key="bloom" data-name="BLOOM"><span class="lbl">BLOOM</span><span class="val">OFF</span></button>';
+  h+='<button class="ctrl" data-key="bloomAmt" data-name="BLOOM AMOUNT"><span class="lbl">BLOOM AMOUNT</span><input type="range" min="0.1" max="1" step="0.05" value="0.5"><span class="val" id="v-bloomAmt">0.5</span></button>';
+  h+='<button class="ctrl toggle" data-key="chroma" data-name="CHROMA"><span class="lbl">CHROMA SPLIT</span><span class="val">OFF</span></button>';
+  h+='<button class="ctrl toggle" data-key="grain" data-name="GRAIN"><span class="lbl">FILM GRAIN</span><span class="val">OFF</span></button>';
+  h+='<button class="ctrl toggle" data-key="vignette" data-name="VIGNETTE"><span class="lbl">VIGNETTE</span><span class="val">ON</span></button>';
+  h+='<div class="cat">CAMERA</div>';
+  h+='<button class="ctrl toggle" data-key="flip" data-name="MIRROR FLIP"><span class="lbl">MIRROR FLIP</span><span class="val">ON</span></button>';
+  h+='<button class="ctrl" data-key="brightness" data-name="BRIGHTNESS"><span class="lbl">BRIGHTNESS</span><input type="range" min="0.4" max="1.6" step="0.05" value="1"><span class="val" id="v-brightness">1.0</span></button>';
+  h+='<button class="ctrl" data-key="contrast" data-name="CONTRAST"><span class="lbl">CONTRAST</span><input type="range" min="0.5" max="1.8" step="0.05" value="1"><span class="val" id="v-contrast">1.0</span></button>';
+  h+='<button class="ctrl" data-key="sat" data-name="SATURATION"><span class="lbl">SATURATION</span><input type="range" min="0.4" max="2" step="0.05" value="1.15"><span class="val" id="v-sat">1.15</span></button>';
+  h+='<div class="cat">SYSTEM</div>';
+  h+='<div class="row-2"><button class="ctrl" data-act="save">SAVE DRAWING</button><button class="ctrl" data-act="export">EXPORT PNG</button></div>';
+  h+='<button class="ctrl" data-act="reset">RESET EVERYTHING</button>';
+  h+='<div class="hint" style="margin:10px 0;color:var(--dim);font-size:11px;line-height:1.8">OPEN HAND = DRAW · FIST = ERASE<br>PINCH = CLICK · SWIPE L/R = COLOR<br>HAND HIGH = BIG BRUSH<br>DOUBLE PINCH = MENU</div>';
+  body.innerHTML=h;
+  // swatches
+  const sw=body.querySelectorAll('.swatch');
+  sw.forEach(b=>b.onclick=()=>{S.color=+b.dataset.i;paintIndicators();});
+  // sliders + toggles + actions — one delegated handler
+  body.addEventListener('input',e=>{
+    if(!e.target.matches('input[type=range]'))return;
+    const k=e.target.closest('.ctrl').dataset.key;
+    S[k]=parseFloat(e.target.value);
+    if(k==='size'){paintIndicators();}
+    const v=$('v-'+k);if(v)v.textContent=(k==='size'||k==='pCount')?(S[k]|0):S[k].toFixed(2);
+  });
+  body.addEventListener('click',e=>{
+    const ctrl=e.target.closest('.ctrl');
+    if(!ctrl)return;
+    if(e.target.matches('input'))return;
+    const k=ctrl.dataset.key;
+    if(k&&ctrl.classList.contains('toggle')){
+      S[k]=!S[k];
+      if(k==='flip')document.body.classList.toggle('noflip',!S.flip);
+      ctrl.querySelector('.val').textContent=S[k]?'ON':'OFF';
+      ctrl.classList.toggle('on',S[k]);
+      toast(ctrl.dataset.name+' '+(S[k]?'ON':'OFF'));
+    }else if(ctrl.dataset.act){
+      const act=ctrl.dataset.act;
+      if(act==='undo')undo();
+      else if(act==='clear')clearAll();
+      else if(act==='save'){saveDrawings();toast('SAVED');}
+      else if(act==='export')exportPNG();
+      else if(act==='reset'){S.strokes.length=0;replayStrokes();saveDrawings();S.color=0;S.size=12;S.particles=false;paintIndicators();toast('RESET');}
+    }
+  });
+  paintIndicators();
+  syncAll();
+}
+function syncAll(){
+  const body=$('drawer-body');
+  for(const el of body.querySelectorAll('.ctrl.toggle')){
+    const k=el.dataset.key;
+    el.classList.toggle('on',!!S[k]);
+    el.querySelector('.val').textContent=S[k]?'ON':'OFF';
+  }
+  for(const el of body.querySelectorAll('.ctrl[data-key] input')){
+    const k=el.dataset.key;
+    el.value=S[k];
+  }
+  document.body.classList.toggle('noflip',!S.flip);
+}
+function paintIndicators(){
+  const ci=$('color-ind');
+  ci.style.background=PALETTE[S.color].c;
+  ci.style.color=PALETTE[S.color].c;
+  $('size-val').textContent=S.size;
+  $('size-ind').querySelector('.dot').style.background=PALETTE[S.color].c;
+  $('size-ind').querySelector('.dot').style.boxShadow='0 0 8px '+PALETTE[S.color].c;
+  const sw=$('drawer-body')?$('drawer-body').querySelectorAll('.swatch'):[];
+  sw.forEach(b=>b.classList.toggle('sel',+b.dataset.i===S.color));
+}
+
+/* ==========================================================================
+   CHEAT SHEET + TOAST
+   ========================================================================== */
+function showCheat(){
+  const el=$('cheat');
+  el.innerHTML='<h1>GESTURES</h1>'+
+    '<div class="row"><b>OPEN HAND</b><span>DRAW</span></div>'+
+    '<div class="row"><b>FIST</b><span>ERASE</span></div>'+
+    '<div class="row"><b>PINCH</b><span>CLICK / SELECT</span></div>'+
+    '<div class="row"><b>SWIPE L/R</b><span>CHANGE COLOR</span></div>'+
+    '<div class="row"><b>HAND HIGH / LOW</b><span>BIGGER / SMALLER BRUSH</span></div>'+
+    '<div class="row"><b>DOUBLE PINCH</b><span>OPEN / CLOSE MENU</span></div>';
+  el.classList.add('show');
+  setTimeout(()=>el.classList.remove('show'),6500);
+}
+let toastT=null;
+function toast(msg){
+  const el=$('toast');
+  el.textContent=msg;
+  el.classList.add('show');
+  clearTimeout(toastT);
+  toastT=setTimeout(()=>el.classList.remove('show'),1100);
+}
+
+/* ==========================================================================
+   PIP DRAG + RESIZE
+   ========================================================================== */
+(function bindPIP(){
+  const wrap=$('pip-wrap');
+  let drag=false,ox=0,oy=0;
+  wrap.addEventListener('pointerdown',e=>{
+    if(e.target.id==='pip-x'||e.target.id==='pip-size')return;
+    drag=true;ox=e.clientX-wrap.offsetLeft;oy=e.clientY-wrap.offsetTop;
+    try{wrap.setPointerCapture(e.pointerId);}catch(err){}
+  });
+  wrap.addEventListener('pointermove',e=>{
+    if(!drag)return;
+    wrap.style.left=clamp(e.clientX-ox,4,window.innerWidth-wrap.offsetWidth-4)+'px';
+    wrap.style.top=clamp(e.clientY-oy,4,window.innerHeight-wrap.offsetHeight-4)+'px';
+    wrap.style.bottom='auto';wrap.style.right='auto';
+  });
+  wrap.addEventListener('pointerup',()=>drag=false);
+  wrap.addEventListener('pointercancel',()=>drag=false);
+  $('pip-size').onclick=e=>{e.stopPropagation();
+    const order=['size-s','size-m','size-l'];
+    const cur=order.findIndex(c=>wrap.classList.contains(c));
+    if(cur>=0)wrap.classList.remove(order[cur]);
+    wrap.classList.add(order[(cur+1)%order.length]);
+  };
+  $('pip-x').onclick=e=>{e.stopPropagation();wrap.classList.remove('on');};
+})();
+
+/* ==========================================================================
+   TOUCH — tap with your real finger works too
+   ========================================================================== */
+(function bindTouch(){
+  const cv=fx;
+  let last=null;
+  cv.addEventListener('pointerdown',e=>{
+    if(e.pointerType!=='touch')return;
+    const r=cv.getBoundingClientRect();
+    const x=(e.clientX-r.left)/r.width*S.w,y=(e.clientY-r.top)/r.height*S.h;
+    last={x,y};
+    beginStroke(x,y);
+  });
+  cv.addEventListener('pointermove',e=>{
+    if(e.pointerType!=='touch'||!last)return;
+    const r=cv.getBoundingClientRect();
+    addStroke((e.clientX-r.left)/r.width*S.w,(e.clientY-r.top)/r.height*S.h);
+  });
+  cv.addEventListener('pointerup',()=>{last=null;endStroke();});
+  cv.addEventListener('pointercancel',()=>{last=null;endStroke();});
+  // pinch-zoom on the whole page is disabled (touch-action none); two-finger
+  // drag on canvas pans nothing — the drawing canvas is pointer-events none
+  // for the hand cursor, so touch goes to #ui instead. Redirect: make #fx
+  // receive touches but keep it transparent to pointer.
+  cv.style.pointerEvents='auto';
+  cv.style.touchAction='none';
+})();
+
+/* ==========================================================================
+   RESIZE + BOOT
+   ========================================================================== */
+function resize(){
+  const w=window.innerWidth||1,h=window.innerHeight||1;
+  if(w<2||h<2)return;
+  S.w=w;S.h=h;
+  S.dpr=Math.min(window.devicePixelRatio||1,1.75);
+  fx.width=Math.round(w*S.dpr);fx.height=Math.round(h*S.dpr);
+  // resizing a canvas clears it — redraw from the vector strokes
+  ink.width=Math.max(2,fx.width);ink.height=Math.max(2,fx.height);
+  replayStrokes();
+  updateCrop();
+}
+window.addEventListener('resize',resize);
+window.addEventListener('orientationchange',()=>setTimeout(resize,250));
+
+function boot(){
+  buildUI();
+  resize();
+  loadMediaPipe().then(()=>{
+    detectLoop();
+  }).catch(()=>{
+    toast('MEDIAPIPE FAILED — TOUCH / MOUSE STILL WORKS');
+  });
+  // keep the PIP visible once the stream is live
+  const check=setInterval(()=>{
+    if(S.camOn&&cam.videoWidth>0){
+      $('pip-wrap').classList.add('on');
+      clearInterval(check);
+    }
+  },300);
+}
+boot();
+</script>
+</body>
+</html>

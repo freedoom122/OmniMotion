@@ -1,0 +1,1352 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  OMNIMOTION — DRAW ON YOUR FACE WITH YOUR HAND
+  A single-file, zero-dependency drawing instrument. Keep it simple:
+  your webcam is the background, your hand is the pen.
+
+  CONCEPT
+    - A big ENABLE CAMERA button first. One click, and your webcam becomes
+      the full-screen mirrored background. You look at yourself.
+    - TWO HANDS, SPLIT ROLES. PERIOD.
+      LEFT  = NAVIGATOR: 3 fingers opens the menu, up/down scrolls the
+              highlight, closing your hand closes the menu. Nothing else.
+      RIGHT = SELECTOR:  1 finger draws, 2 fingers erases, and while the
+              menu is open a pinch CLICKS the highlighted row.
+    - Menu rows are huge (80px), the highlight glows white and pulses,
+      and value rows (brush size / opacity / color) open an edit screen:
+      left hand up/down adjusts, right pinch confirms, left fist cancels.
+    - The only place tracking is visualized is the tiny PIP (top right)
+
+  STACK
+    - Vanilla JS + Canvas 2D, zero dependencies
+    - MediaPipe HandLandmarker from jsDelivr (two hands, handedness-split)
+    - Tracking loop runs at ~15fps, the render loop runs at 60fps and lerps
+      the cursor between detections
+    - Drawings persist to localStorage and export as PNG over your webcam
+
+  LAYERS (z-order)
+    - #cam  : video element, object-fit cover, z-index 0  (your face)
+    - #fx   : canvas — drawing + particles + effects + cursor, z-index 1
+    - #ui   : DOM overlay — hamburger, PIP, indicators, drawer, z-index 100
+    - #gate : ENABLE CAMERA screen, z-index 200
+  ============================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#05070c">
+<title>OMNIMOTION // DRAW ON YOUR FACE</title>
+<style>
+/* ==========================================================================
+   BASE
+   ========================================================================== */
+:root{
+  --cyan:#00f0ff; --mag:#ff00a0; --gold:#ffd700; --grn:#39ff14;
+  --bg:#05070c; --panel:rgba(6,10,20,.86);
+  --tx:#cfe9ff; --dim:#5d7f96;
+}
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{width:100%;height:100%;overflow:hidden;background:var(--bg)}
+body{
+  color:var(--tx);font-family:"Courier New",ui-monospace,Menlo,monospace;
+  text-transform:uppercase;letter-spacing:.12em;font-size:13px;
+  -webkit-user-select:none;user-select:none;touch-action:none;
+  overscroll-behavior:none;
+}
+
+/* ==========================================================================
+   LAYERS
+   ========================================================================== */
+/* z0 — your webcam is the whole background */
+#cam{
+  position:fixed;inset:0;width:100%;height:100%;object-fit:cover;
+  z-index:0;transform:scaleX(-1);pointer-events:none;background:#000;
+}
+body.noflip #cam{transform:none}
+/* z1 — drawing + particles + effects + cursor */
+#fx{position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;display:block}
+/* z100 — UI overlay */
+#ui{position:fixed;inset:0;z-index:100;pointer-events:none}
+#ui>*{pointer-events:auto}
+
+/* ==========================================================================
+   HAMBURGER + MINIMAL INDICATORS
+   ========================================================================== */
+#burger{
+  position:fixed;top:14px;left:14px;z-index:120;width:48px;height:48px;border-radius:12px;
+  border:1px solid rgba(0,240,255,.5);background:rgba(6,10,20,.7);color:var(--cyan);
+  font-size:22px;cursor:pointer;box-shadow:0 0 14px rgba(0,240,255,.25);
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  transition:opacity .4s,transform .15s;
+}
+#burger:active{transform:scale(.94)}
+#color-ind{
+  position:fixed;bottom:16px;left:16px;z-index:120;width:34px;height:34px;border-radius:50%;
+  border:2px solid rgba(255,255,255,.55);box-shadow:0 0 16px currentColor;
+  transition:opacity .4s;pointer-events:none;
+}
+#size-ind{
+  position:fixed;bottom:16px;right:16px;z-index:120;min-width:74px;min-height:44px;padding:6px 12px;
+  border-radius:10px;display:flex;align-items:center;justify-content:center;gap:9px;
+  background:rgba(6,10,20,.66);border:1px solid rgba(0,240,255,.35);
+  color:var(--cyan);font-size:12px;letter-spacing:.1em;transition:opacity .4s;pointer-events:none;
+}
+#size-ind .dot{width:12px;height:12px;border-radius:50%;background:var(--cyan);box-shadow:0 0 8px var(--cyan);flex:none;transition:width .12s,height .12s}
+
+/* while actively drawing, the chrome fades so you can see your stroke */
+body.drawing #burger,body.drawing #color-ind,body.drawing #size-ind{opacity:0;pointer-events:none}
+body.drawing #pip-wrap{opacity:.25}
+
+/* gesture name label — flashes when your hand changes mode */
+#glabel{
+  position:fixed;bottom:118px;left:50%;transform:translateX(-50%);z-index:125;
+  font-size:16px;letter-spacing:.35em;color:var(--cyan);text-shadow:0 0 18px currentColor;
+  opacity:0;transition:opacity .18s;pointer-events:none;white-space:nowrap;
+}
+#glabel.show{opacity:1}
+
+/* ==========================================================================
+   PIP — the ONLY place tracking is visualized (top right, draggable)
+   ========================================================================== */
+#pip-wrap{
+  position:fixed;top:16px;right:16px;z-index:110;width:140px;
+  border:1px solid rgba(0,240,255,.6);border-radius:10px;overflow:hidden;cursor:move;
+  background:#000;box-shadow:0 0 20px rgba(0,240,255,.4);
+  transition:opacity .4s;display:none;
+}
+#pip-wrap.on{display:block}
+#pip{width:100%;height:auto;display:block;transform:scaleX(-1);background:#000}
+body.noflip #pip{transform:none}
+#pip-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#pip-tag{position:absolute;bottom:2px;left:5px;font-size:9px;color:var(--cyan);letter-spacing:.18em;
+  text-shadow:0 0 6px rgba(0,240,255,.9);pointer-events:none}
+#pip-size{position:absolute;top:2px;right:22px;width:18px;height:18px;border-radius:50%;
+  border:1px solid rgba(0,240,255,.7);background:rgba(5,5,12,.8);color:var(--cyan);font-size:10px;cursor:pointer;display:none}
+#pip-x{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;
+  border:1px solid rgba(255,0,160,.8);background:rgba(5,5,12,.8);color:var(--mag);font-size:10px;cursor:pointer;display:none}
+#pip-wrap:hover #pip-x,#pip-wrap:hover #pip-size{display:block}
+#pip-wrap.size-m{width:210px}
+#pip-wrap.size-l{width:300px}
+
+/* ==========================================================================
+   CHEAT SHEET + TOAST
+   ========================================================================== */
+#cheat{
+  position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:130;
+  background:rgba(6,10,20,.88);border:1px solid rgba(0,240,255,.4);border-radius:14px;
+  padding:18px 24px;text-align:center;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+  box-shadow:0 0 40px rgba(0,240,255,.25);opacity:0;pointer-events:none;transition:opacity .5s;
+  max-width:88vw;
+}
+#cheat.show{opacity:1}
+#cheat h1{font-size:15px;color:var(--cyan);letter-spacing:.35em;text-shadow:0 0 12px var(--cyan);margin-bottom:10px}
+#cheat .row{display:flex;justify-content:space-between;gap:24px;font-size:12px;margin:5px 0;letter-spacing:.12em}
+#cheat .row b{color:var(--gold);font-weight:normal}
+#toast{
+  position:fixed;bottom:64px;left:50%;transform:translateX(-50%);z-index:130;
+  background:rgba(6,10,20,.85);border:1px solid rgba(255,215,0,.5);border-radius:8px;
+  padding:8px 16px;color:var(--gold);font-size:14px;letter-spacing:.18em;opacity:0;
+  transition:opacity .25s;pointer-events:none;white-space:nowrap;
+}
+#toast.show{opacity:1}
+
+/* ==========================================================================
+   GATE — the ENABLE CAMERA screen (shown first, no auto-request loop)
+   ========================================================================== */
+#gate{
+  position:fixed;inset:0;z-index:200;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:20px;text-align:center;padding:24px;
+  background:radial-gradient(1200px 800px at 50% 30%,#0a1526,#05070c 70%);
+}
+#gate.hide{display:none}
+#gate h1{font-size:22px;color:var(--cyan);letter-spacing:.5em;text-shadow:0 0 22px var(--cyan);margin-bottom:4px}
+#gate p{font-size:13px;color:var(--dim);max-width:320px;line-height:1.9}
+#gate-main{
+  min-height:64px;min-width:240px;border:1px solid rgba(0,240,255,.7);border-radius:14px;
+  background:rgba(0,240,255,.12);color:var(--cyan);font:inherit;font-size:16px;letter-spacing:.25em;
+  cursor:pointer;text-shadow:0 0 10px rgba(0,240,255,.8);
+  animation:pulse 1.6s ease-in-out infinite;
+}
+@keyframes pulse{0%,100%{box-shadow:0 0 18px rgba(0,240,255,.35)}50%{box-shadow:0 0 36px rgba(0,240,255,.8)}}
+#gate-alt{
+  min-height:52px;min-width:210px;border:1px solid rgba(95,125,150,.55);border-radius:12px;
+  background:rgba(95,125,150,.08);color:var(--dim);font:inherit;font-size:13px;letter-spacing:.2em;
+  cursor:pointer;display:none;
+}
+#gate-alt:hover{color:var(--tx);border-color:rgba(95,125,150,.9)}
+
+/* ==========================================================================
+   THE BIG DRAWER — one scrollable menu with everything
+   ========================================================================== */
+#drawer{
+  position:fixed;top:0;left:0;bottom:0;width:340px;z-index:110;
+  background:var(--panel);backdrop-filter:blur(16px) saturate(1.3);
+  -webkit-backdrop-filter:blur(16px) saturate(1.3);
+  border-right:1px solid rgba(0,240,255,.2);box-shadow:24px 0 60px rgba(0,0,0,.5);
+  transform:translateX(-104%);transition:transform .3s cubic-bezier(.2,.8,.2,1);
+  display:flex;flex-direction:column;overflow:hidden;
+}
+#drawer.open{transform:none}
+#drawer-head{
+  flex:none;display:flex;align-items:center;justify-content:space-between;
+  padding:14px 16px;border-bottom:1px solid rgba(0,240,255,.15);
+}
+#drawer-head h1{font-size:14px;color:var(--cyan);letter-spacing:.3em;text-shadow:0 0 10px var(--cyan)}
+#drawer-head button{
+  width:40px;height:40px;border-radius:10px;border:1px solid rgba(255,0,160,.6);
+  background:rgba(255,0,160,.08);color:var(--mag);font-size:15px;cursor:pointer;
+}
+#drawer-body{flex:1;overflow-y:auto;padding:8px 14px 40px;-webkit-overflow-scrolling:touch}
+#drawer-body::-webkit-scrollbar{width:5px}
+#drawer-body::-webkit-scrollbar-thumb{background:rgba(0,240,255,.3);border-radius:3px}
+.cat{font-size:12px;color:var(--mag);letter-spacing:.3em;margin:16px 0 8px;text-shadow:0 0 8px rgba(255,0,160,.6)}
+.cat:first-child{margin-top:6px}
+/* menu rows — HUGE (80px min, 18px text), one setting each, hand-scrollable */
+.mrow{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px;width:100%;
+  min-height:80px;margin:6px 0;padding:12px 18px;
+  border:1px solid rgba(0,240,255,.22);border-radius:12px;background:rgba(8,14,26,.55);
+  color:#9fd8ee;font:inherit;font-size:18px;letter-spacing:.12em;cursor:pointer;text-align:left;
+  transition:border-color .12s,background .12s,box-shadow .12s,transform .08s;
+}
+.mrow:hover{border-color:rgba(0,240,255,.55)}
+.mrow .mlbl{flex:1}
+.mrow .mval{color:var(--gold);font-size:18px;min-width:52px;text-align:right;letter-spacing:.08em;white-space:nowrap}
+.mrow .marr{color:var(--dim);font-size:13px;margin-left:8px}
+.mrow.on{background:rgba(57,255,20,.12);border-color:var(--grn);color:var(--grn);box-shadow:0 0 10px rgba(57,255,20,.35)}
+.mrow.on .mval{color:var(--grn)}
+.mrow.on .marr{color:var(--grn)}
+/* selected row — thick white LEFT border + glow, pulses gently so it's
+always obvious which row a right-hand pinch will hit */
+.mrow.sel{border-color:rgba(255,255,255,.6);border-left:5px solid #fff;background:rgba(255,255,255,.08);box-shadow:0 0 20px rgba(255,255,255,.55),inset 0 0 16px rgba(255,255,255,.07);color:#fff;transform:scale(1.015);animation:selPulse 1.2s ease-in-out infinite}
+.mrow.sel .mval{color:#fff}
+.mrow.sel .marr{color:#fff}
+@keyframes selPulse{0%,100%{box-shadow:0 0 10px rgba(255,255,255,.35),inset 0 0 12px rgba(255,255,255,.05)}50%{box-shadow:0 0 28px rgba(255,255,255,.85),inset 0 0 20px rgba(255,255,255,.1)}}
+/* edit screen — the row being adjusted goes gold; everything else recedes */
+.mrow.edit{border-color:var(--gold);border-left:5px solid var(--gold);background:rgba(255,215,0,.1);box-shadow:0 0 22px rgba(255,215,0,.55);animation:rowPulse 1s ease-in-out infinite}
+.mrow.edit .mval{color:var(--gold)}
+.mrow.edit .marr{color:var(--gold)}
+@keyframes rowPulse{0%,100%{box-shadow:0 0 12px rgba(255,215,0,.35)}50%{box-shadow:0 0 26px rgba(255,215,0,.75)}}
+#drawer-body.editing .mrow:not(.edit){opacity:.35;filter:saturate(.5)}
+/* horizontal slider bar shown inside value rows while editing */
+.mbar{display:none;width:100%;height:8px;border-radius:4px;background:rgba(255,255,255,.08);overflow:hidden;margin:2px 0 4px}
+.mbar i{display:block;height:100%;background:var(--cyan);box-shadow:0 0 10px var(--cyan);border-radius:4px}
+.mrow .hint{font-size:10px;color:var(--dim);letter-spacing:.1em}
+/* indicator pulse on wave — the color dot / brush dots pop */
+#color-ind.pulse,#size-ind.pulse{animation:indPulse .6s ease-out}
+@keyframes indPulse{0%{transform:scale(1)}35%{transform:scale(1.45)}100%{transform:scale(1)}}
+
+/* ==========================================================================
+   RESPONSIVE — phone
+   ========================================================================== */
+@media (max-width:768px){
+  body{font-size:16px}
+  #burger{width:56px;height:56px;font-size:26px;border-radius:14px}
+  #drawer{width:85vw;max-width:360px}
+  #drawer-body{padding:8px 16px 60px}
+  .mrow{min-height:88px;font-size:18px;border-radius:14px;padding:14px 16px}
+  .mrow .mval{font-size:18px}
+  .mbar{height:10px}
+  .cat{font-size:14px}
+  #color-ind{width:44px;height:44px;bottom:18px;left:18px}
+  #size-ind{min-height:56px;font-size:15px;bottom:18px;right:18px;padding:8px 14px}
+  #pip-wrap{width:120px;top:14px;right:14px}
+  #glabel{font-size:20px;bottom:150px}
+  #cheat h1{font-size:18px}
+  #cheat .row{font-size:14px}
+  #gate h1{font-size:26px}
+  #gate p{font-size:15px}
+}
+/* landscape phones: full-height sidebar */
+@media (max-width:768px) and (orientation:landscape){
+  #drawer{width:min(360px,70vw)}
+}
+</style>
+</head>
+<body>
+
+<!-- ============ LAYER 0: YOUR FACE ============ -->
+<video id="cam" autoplay playsinline muted></video>
+
+<!-- ============ LAYER 1: DRAWING + PARTICLES + EFFECTS + CURSOR ============ -->
+<canvas id="fx"></canvas>
+
+<!-- ============ LAYER 100: UI ============ -->
+<div id="ui">
+  <button id="burger" title="MENU (double pinch)">☰</button>
+  <div id="color-ind"></div>
+  <div id="size-ind"><span class="dot"></span><span id="size-val">12</span></div>
+  <div id="glabel"></div>
+
+  <!-- PIP: the only place you see tracking -->
+  <div id="pip-wrap" class="size-s">
+    <video id="pip" autoplay playsinline muted></video>
+    <canvas id="pip-canvas"></canvas>
+    <span id="pip-tag">TRACKING</span>
+    <button id="pip-size">◻</button>
+    <button id="pip-x">✕</button>
+  </div>
+
+  <div id="cheat"></div>
+  <div id="toast"></div>
+
+  <!-- THE drawer -->
+  <div id="drawer">
+    <div id="drawer-head"><h1>OMNIMOTION</h1><button id="drawer-close">✕</button></div>
+    <div id="drawer-body"></div>
+  </div>
+</div>
+
+<!-- ============ GATE — big enable-camera screen ============ -->
+<div id="gate">
+  <h1>OMNIMOTION</h1>
+  <p id="gate-msg">DRAW ON YOUR FACE WITH YOUR HAND.<br>ENABLE YOUR CAMERA TO BEGIN.</p>
+  <button id="gate-main">ENABLE CAMERA</button>
+  <button id="gate-alt">DRAW WITHOUT CAMERA</button>
+</div>
+
+<script>
+'use strict';
+/* ==========================================================================
+   UTILITIES
+   ========================================================================== */
+const TAU=Math.PI*2;
+const $=id=>document.getElementById(id);
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const lerp=(a,b,t)=>a+(b-a)*t;
+const rand=(a=1,b)=>b===undefined?Math.random()*a:a+Math.random()*(b-a);
+const rgba=(r,g,b,a)=>'rgba('+r+','+g+','+b+','+a+')';
+function makeCanvas(w,h){const c=document.createElement('canvas');c.width=w|0;c.height=h|0;return c;}
+
+/* ==========================================================================
+   STATE
+   ========================================================================== */
+const PALETTE=[
+  {name:'CYAN',   c:'#00f0ff'},
+  {name:'MAGENTA',c:'#ff00a0'},
+  {name:'GOLD',   c:'#ffd700'},
+  {name:'GREEN',  c:'#39ff14'},
+  {name:'RED',    c:'#ff2d2d'},
+  {name:'BLUE',   c:'#3d7bff'},
+  {name:'WHITE',  c:'#ffffff'},
+  {name:'ORANGE', c:'#ff8c00'}
+];
+const S={
+  w:0,h:0,dpr:1,
+  // hand tracking
+  track:{x:0,y:0,visible:false,lm:null,score:0},  // raw (smoothed by lerp in loop)
+  time:0,
+  // drawing
+  color:0,size:12,opacity:1,erase:false,
+  strokes:[],cur:null,
+  // options
+  particles:false,pCount:600,glow:false,glowAmt:0.5,
+  bloom:false,chroma:false,grain:false,vignette:true,
+  flip:true,brightness:1,contrast:1,sat:1.1,
+  drawerOpen:false,
+  drawing:false,
+  camOn:false,
+  // view state (identity by default — reserved, nothing drives zoom/pan now)
+  viewScale:1,viewX:0,viewY:0,
+  pause:false,lowPerf:false
+};
+const ink=makeCanvas(2,2);const ictx=ink.getContext('2d');
+const fx=$('fx');const fctx=fx.getContext('2d');
+const noiseTex=makeCanvas(96,96); // grain texture
+(function(){
+  const g=noiseTex.getContext('2d');
+  const d=g.createImageData(96,96);
+  for(let i=0;i<d.data.length;i+=4){const v=(Math.random()*255)|0;d.data[i]=v;d.data[i+1]=v;d.data[i+2]=v;d.data[i+3]=26;}
+  g.putImageData(d,0,0);
+})();
+const vign=makeCanvas(8,8); // vignette texture (tiny, stretched)
+(function(){
+  const g=vign.getContext('2d');
+  const gr=g.createRadialGradient(4,4,1.5,4,4,5.6);
+  gr.addColorStop(0,'rgba(0,0,0,0)');
+  gr.addColorStop(1,'rgba(0,0,0,0.5)');
+  g.fillStyle=gr;g.fillRect(0,0,8,8);
+})();
+const fxRings=[]; // "poof" rings — erase puffs + stroke-start ripples
+
+/* ==========================================================================
+   CAMERA — gated behind the ENABLE CAMERA button, never auto-loops
+   ========================================================================== */
+const cam=$('cam'),pip=$('pip');
+async function requestCamera(){
+  const main=$('gate-main');
+  main.disabled=true;
+  $('gate-msg')&&($('gate-msg').textContent='STARTING CAMERA…');
+  try{
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('no getUserMedia');
+    const stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'user'},audio:false});
+    cam.srcObject=stream;await cam.play().catch(()=>{});
+    pip.srcObject=stream;await pip.play().catch(()=>{});
+    S.camOn=true;
+    resize(); // camera start often lands before layout settles — make sure dims are real
+    $('gate').classList.add('hide');
+    showCheat();
+  }catch(err){
+    $('gate-msg').innerHTML='CAMERA BLOCKED OR UNAVAILABLE.<br>ALLOW ACCESS IN YOUR BROWSER, THEN TRY AGAIN.';
+    main.textContent='TRY AGAIN';
+    $('gate-alt').style.display='block';
+  }
+  main.disabled=false;
+}
+$('gate-main').onclick=requestCamera;
+$('gate-alt').onclick=()=>{
+  $('gate').classList.add('hide');
+  S.noCam=true;
+  toast('TOUCH / MOUSE DRAWING');
+};
+
+/* ==========================================================================
+   MEDIAPIPE HANDS — loaded from jsDelivr with version fallbacks
+   ========================================================================== */
+const MP_VERSIONS=['0.10.22','0.10.14','0.10.3'];
+const HAND_MODEL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+let handLandmarker=null;
+
+async function loadMediaPipe(){
+  let mod=null,ver=null;
+  for(const v of MP_VERSIONS){
+    try{mod=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@'+v);ver=v;break;}catch(e){}
+  }
+  if(!mod)throw new Error('mediapipe cdn unreachable');
+  const m=mod.FilesetResolver?mod:mod.default;
+  const fileset=await m.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@'+ver+'/wasm');
+  handLandmarker=await m.HandLandmarker.createFromOptions(fileset,{
+    baseOptions:{modelAssetPath:HAND_MODEL,delegate:'CPU'},
+    runningMode:'VIDEO',numHands:2
+  });
+}
+
+/* ---- map a normalized landmark to screen px, honoring the cover-crop ---- */
+const crop={x0:0,x1:1,y0:0,y1:1};
+function updateCrop(){
+  const vw=cam.videoWidth||1,vh=cam.videoHeight||1;
+  const sw=S.w,sh=S.h;
+  const va=vw/vh,sa=sw/sh;
+  if(va>sa){ // video wider than screen -> crop left/right
+    const vis=sa/va;
+    crop.x0=(1-vis)/2;crop.x1=1-crop.x0;crop.y0=0;crop.y1=1;
+  }else{ // screen wider -> crop top/bottom
+    const vis=va/sa;
+    crop.y0=(1-vis)/2;crop.y1=1-crop.y0;crop.x0=0;crop.x1=1;
+  }
+}
+function mapX(nx){
+  const u=(nx-crop.x0)/(crop.x1-crop.x0); // 0..1 across the visible video
+  return S.flip?(1-u)*S.w:u*S.w;           // mirrored display = flip x
+}
+function mapY(ny){return (ny-crop.y0)/(crop.y1-crop.y0)*S.h;}
+
+/* ---- tracking loop: ~15fps, writes targets only; render loop lerps at 60 ---- */
+let detectBusy=false;
+async function detectLoop(){
+  if(detectBusy){setTimeout(detectLoop,66);return;} // never queue up frames
+  if(!handLandmarker||cam.readyState<2||!S.camOn){setTimeout(detectLoop,100);return;}
+  detectBusy=true;
+  try{
+    const res=handLandmarker.detectForVideo(cam,performance.now());
+    const now=performance.now();
+    // label every detected hand — MediaPipe says Left/Right, we trust it.
+    const seen=[];
+    if(res.landmarks){
+      for(let i=0;i<res.landmarks.length&&i<2;i++){
+        const lm=res.landmarks[i];
+        let label=null;
+        try{label=res.handedness&&res.handedness[i]&&res.handedness[i][0]?res.handedness[i][0].categoryName:null;}catch(e){}
+        if(label!=='Left'&&label!=='Right')label=(mapX(lm[8].x)>S.w/2)?'Right':'Left';
+        seen.push({lm,label});
+      }
+    }
+    // role split: RIGHT hand draws/tools, LEFT hand modifies. Solo hand = fallback.
+    let R=null,L=null;
+    if(seen.length===1)R=seen[0];
+    else if(seen.length>=2){
+      const r=seen.find(h=>h.label==='Right'),l=seen.find(h=>h.label==='Left');
+      if(r&&l){R=r;L=l;}
+      else if(r){R=r;L=seen[0]===r?seen[1]:seen[0];}
+      else if(l){L=l;R=seen[0]===l?seen[1]:seen[0];}
+      else{R=seen[0];L=seen[1];}
+    }
+    if(R)updateHand(HandR,R,now);
+    if(L)updateHand(HandL,L,now);
+    if(!R&&!L){
+      HandR.seen=false;HandL.seen=false;
+      handLostT+=66;
+      if(handLostT>600&&state!==ST.IDLE)setState(ST.IDLE); // hands gone -> clean idle
+    }else handLostT=0;
+    if(HandR.seen)stepRight(now);
+    if(HandL.seen)stepLeft(now);
+  }catch(e){}
+  detectBusy=false;
+  setTimeout(detectLoop,66); // ~15fps — plenty, the cursor is lerped at 60
+}
+
+/* ==========================================================================
+   STATE MACHINE — finger count IS the mode. Like a game controller:
+   RIGHT hand (or the solo hand): 1 = DRAW, 2 = ERASE, 3 = MENU, 0/4 = IDLE.
+   Wave left = cycle color, wave right = brush size, pinch = confirm/click.
+   LEFT hand modifies: 2 = zoom/pan, 3 = live hue palette, 4 = pause,
+   fist hold = undo (while drawing) or clear.
+   ========================================================================== */
+const ST={IDLE:0,DRAW:1,ERASE:2,MENU:3};
+let state=ST.IDLE;
+let handLostT=0;
+let menuIdx=0,menuEdit=null,menuRefY=null;
+let greenFlashT=0,whiteFlashT=0,undoFloatT=0;
+let FINGER_BUF=8/720; // dead-zone so near-curled fingers don't flicker (px on video)
+
+function mkHand(role){
+  return {role,seen:false,lm:null,x:0,y:0,sx:0,sy:0,vis:0,lost:0,
+    count:0,lastCount:-1,stab:0,pinch:false,rawPinch:false,pinchSt:0,pinchPrev:false,pinchT:0,
+    vx:0,vy:0,lastSeen:0,z:0.5};
+}
+const HandR=mkHand('R'),HandL=mkHand('L');
+
+/* finger up = tip higher than its pip knuckle (mediapipe y grows downward),
+   with a small buffer so half-curled fingers don't flap between states */
+function fingerUp(lm,tip,pip){return !!(lm[tip]&&lm[pip]&&lm[tip].y<lm[pip].y-FINGER_BUF);}
+function countFingers(lm){
+  let n=0;
+  if(fingerUp(lm,8,6))n++;    // index tip vs pip
+  if(fingerUp(lm,12,10))n++;  // middle tip vs pip
+  if(fingerUp(lm,16,14))n++;  // ring tip vs pip
+  if(fingerUp(lm,20,18))n++;  // pinky tip vs pip
+  return n;                    // thumb never counts — it's only for pinching
+}
+function baseStateByCount(c){return c===1?ST.DRAW:(c===2?ST.ERASE:(c===3?ST.MENU:ST.IDLE));}
+/* pinch vs fist: a fist also brings thumb+index together, so a real pinch is
+   thumb close to the index TIP but far from the index KNUCKLE (pip) */
+function isPinch(lm){
+  const d48=Math.hypot(lm[4].x-lm[8].x,lm[4].y-lm[8].y);
+  const d46=Math.hypot(lm[4].x-lm[6].x,lm[4].y-lm[6].y);
+  return d48<0.05&&d48<d46*0.5;
+}
+
+/* brush color — always one of the 8 palette colors now */
+function brushColor(){return PALETTE[S.color].c;}
+
+/* push a fresh detection into a hand: position, velocity, z-depth, count, pinch */
+function updateHand(hand,det,now){
+  const lm=det.lm;
+  if(!lm||lm.length<21)return;
+  hand.lm=lm;
+  const nx=mapX(lm[8].x),ny=mapY(lm[8].y);
+  const dt=hand.lastSeen?(now-hand.lastSeen)/1000:0;
+  if(dt>0.02){hand.vx=(nx-hand.x)/dt;hand.vy=(ny-hand.y)/dt;}
+  hand.x=nx;hand.y=ny;
+  hand.lastSeen=now;
+  hand.seen=true;
+  // z-depth proxy: wrist->middle-tip distance, normalized to the video height
+  const m=lm[0],t=lm[12];
+  const size=m&&t?Math.hypot(t.x-m.x,t.y-m.y):0.1;
+  hand.z=clamp((size-0.09)/0.22,0,1);
+  hand.count=countFingers(lm);
+  // pinch (thumb+index) — raw flag guards the count-based exits
+  hand.rawPinch=isPinch(lm);
+  hand.pinchSt=hand.rawPinch?Math.min(3,hand.pinchSt+1):Math.max(0,hand.pinchSt-1);
+  hand.pinch=hand.pinchSt>=2;
+  if(hand.pinch&&hand.pinchT===0)hand.pinchT=now;
+  if(!hand.pinch)hand.pinchT=0;
+  FINGER_BUF=8/(cam.videoHeight||720);
+}
+
+function setState(s){
+  if(state===s)return;
+  endStroke(); // the previous action stops cleanly — no ghost lines
+  state=s;
+  // the menu DOM follows MENU state
+  if(s===ST.MENU&&!S.drawerOpen){S.drawerOpen=true;$('drawer').classList.add('open');menuEdit=null;menuIdx=0;refreshMenu();}
+  if(s!==ST.MENU&&S.drawerOpen){S.drawerOpen=false;$('drawer').classList.remove('open');menuEdit=null;}
+  if(s===ST.DRAW)showGesture('DRAW','#00f0ff');
+  else if(s===ST.ERASE)showGesture('ERASE','#ff00a0');
+  else if(s===ST.MENU)showGesture('MENU','#ffd700');
+  else hideGesture();
+  menuRefY=null;
+}
+/* where we land when the menu closes — right hand's current count decides */
+function stateAfterMenu(){
+  const c=HandR.count;
+  return c===1?ST.DRAW:(c===2?ST.ERASE:ST.IDLE);
+}
+
+/* ================= RIGHT HAND — the SELECTOR =================
+   1 finger = draw, 2 fingers = erase (menu closed). While the menu is
+   open its ONLY job is to pinch-click the highlighted row (or confirm
+   an edit). Its finger count is ignored entirely in menu state. */
+function stepRight(now){
+  const h=HandR;
+  const c=h.count;
+  if(c===h.lastCount)h.stab=Math.min(3,h.stab+1);else{h.lastCount=c;h.stab=1;}
+  const pinchEdge=h.pinch&&!h.pinchPrev;
+  h.pinchPrev=h.pinch;
+  $('pip-tag').textContent=(c>0?c+' FINGERS · ':'')+'TRACKING';
+  if(state===ST.MENU&&S.drawerOpen){
+    if(pinchEdge){
+      greenFlash();
+      if(menuEdit!==null){menuEdit=null;refreshMenu();toast('LOCKED');}
+      else menuActivate();
+      // re-anchor the left hand's scroll reference at its REAL position,
+      // so the first up/down movement after a pinch is never swallowed
+      menuRefY=HandL.seen?HandL.y:null;
+    }
+    return; // everything else ignored until the menu closes
+  }
+  const base=h.stab>=2?baseStateByCount(c):null;
+  if(base!==null&&base!==ST.MENU&&base!==state)setState(base);
+}
+
+/* ================= LEFT HAND — the NAVIGATOR =================
+   3 fingers opens the menu and scrolls the highlight up/down, row by row.
+   Closing the hand closes the menu (or cancels an in-progress edit).
+   That is ALL the left hand does — it never draws, never erases. */
+function stepLeft(now){
+  const h=HandL;
+  const c=h.count;
+  if(c===h.lastCount)h.stab=Math.min(3,h.stab+1);else{h.lastCount=c;h.stab=1;}
+  const stable=h.stab>=2;
+  if(state===ST.MENU&&S.drawerOpen){
+    if(stable&&c===3){
+      if(menuEdit!==null)menuNavEdit(h);else menuNav(h);
+    }else if(stable){
+      if(menuEdit!==null){menuEdit=null;menuRefY=null;refreshMenu();toast('CANCELLED');}
+      else setState(stateAfterMenu()); // hand closed -> menu closes
+    }
+    return;
+  }
+  // menu closed: 3 fingers OPENS the menu. That is the left hand's only power.
+  if(stable&&c===3){menuIdx=0;menuEdit=null;setState(ST.MENU);menuRefY=h.y;}
+}
+
+/* ---- menu: 8 huge rows, ONE highlighted, pulses white; left hand scrolls ---- */
+const MENU_ROWS=[
+  {type:'val',key:'size',label:'BRUSH SIZE',val:()=>S.size+'px'},
+  {type:'val',key:'opacity',label:'OPACITY',val:()=>Math.round(S.opacity*100)+'%'},
+  {type:'val',key:'color',label:'COLOR',val:()=>PALETTE[S.color].name},
+  {type:'toggle',key:'glow',label:'GLOW',val:()=>S.glow?'ON':'OFF'},
+  {type:'toggle',key:'particles',label:'PARTICLES',val:()=>S.particles?'ON':'OFF'},
+  {type:'act',act:'undo',label:'UNDO'},
+  {type:'act',act:'clear',label:'CLEAR CANVAS'},
+  {type:'act',act:'export',label:'EXPORT PNG'}
+];
+function menuNav(h){ // main list: 50px neutral-zone, resets after each step
+  if(menuRefY===null)menuRefY=h.y;
+  const dy=h.y-menuRefY;
+  if(dy>50){menuMove(1);menuRefY=h.y;}
+  else if(dy<-50){menuMove(-1);menuRefY=h.y;}
+}
+function menuNavEdit(h){ // editing a value: up = bigger, down = smaller
+  if(menuRefY===null)menuRefY=h.y;
+  const dy=h.y-menuRefY;
+  if(dy>50){menuRefY=h.y;adjustMenuEdit(-1);}
+  else if(dy<-50){menuRefY=h.y;adjustMenuEdit(1);}
+}
+function menuMove(dir){
+  menuIdx=clamp(menuIdx+dir,0,MENU_ROWS.length-1);
+  refreshMenu();
+  const row=$('drawer-body').children[menuIdx];
+  if(row&&row.scrollIntoView)row.scrollIntoView({block:'nearest'});
+}
+function menuActivate(){
+  const row=MENU_ROWS[menuIdx];
+  if(!row)return;
+  if(row.type==='val'){ // enter the setting's edit screen
+    menuEdit=row.key;menuRefY=null;refreshMenu();
+    toast(row.label+' — UP/DOWN ADJUST · PINCH LOCK');
+  }else if(row.type==='toggle'){
+    S[row.key]=!S[row.key];
+    refreshMenu();
+    toast(row.label+' '+(S[row.key]?'ON':'OFF'));
+  }else{
+    if(row.act==='undo')undo();
+    else if(row.act==='clear'){whiteFlash();clearAll();}
+    else if(row.act==='export')exportPNG();
+    refreshMenu();
+  }
+}
+function adjustMenuEdit(dir){
+  if(menuEdit==='size'){S.size=clamp(S.size+dir*2,2,50);paintIndicators();}
+  else if(menuEdit==='opacity'){S.opacity=clamp(S.opacity+dir*0.05,0.1,1);}
+  else if(menuEdit==='color'){cycleColor(dir);pulseEl('color-ind');}
+  refreshMenu();
+}
+function menuValFraction(key){
+  if(key==='size')return S.size/50;
+  if(key==='opacity')return S.opacity;
+  if(key==='color')return S.color/PALETTE.length;
+  return 0;
+}
+function refreshMenu(){
+  const body=$('drawer-body');
+  if(!body)return;
+  body.classList.toggle('editing',menuEdit!==null);
+  const rows=body.children;
+  for(let i=0;i<rows.length&&i<MENU_ROWS.length;i++){
+    const el=rows[i],def=MENU_ROWS[i];
+    el.classList.toggle('sel',i===menuIdx);
+    el.classList.toggle('on',def.type==='toggle'&&!!S[def.key]);
+    el.classList.toggle('edit',menuEdit===def.key);
+    const v=el.querySelector('.mval');
+    if(v)v.textContent=(def.val?def.val():'')+(def.type==='val'?(menuEdit===def.key?' ◀ UP/DOWN':' ▶'):'');
+    const bar=el.querySelector('.mbar');
+    if(bar){bar.style.display=def.type==='val'&&menuEdit===def.key?'block':'none';
+      const fill=bar.querySelector('i');
+      if(fill)fill.style.width=Math.round(menuValFraction(def.key)*100)+'%';}
+  }
+}
+/* ==========================================================================
+   DRAWING ENGINE — vector strokes, live paint, smooth quadratic replay
+   ========================================================================== */
+function beginStroke(x,y,forceErase){
+  if(S.drawerOpen||S.pause)return;
+  // hand drives the mode; the MODE toggle matters only for touch/mouse users
+  const eraseNow=forceErase||(state===ST.ERASE)||(!HandR.seen&&S.erase);
+  const m=eraseNow?'erase':'draw';
+  const col=brushColor();
+  S.cur={mode:m,color:col,size:S.size*(eraseNow?2.4:1),opacity:S.opacity,pts:[[x,y]]};
+  poof(x,y,eraseNow);
+  S._lastPoof={x,y};
+  const c=ictx;
+  c.setTransform(S.dpr,0,0,S.dpr,0,0);
+  c.globalCompositeOperation=m==='erase'?'destination-out':'source-over';
+  c.globalAlpha=m==='erase'?1:S.opacity;
+  c.lineWidth=S.cur.size;c.lineCap='round';c.lineJoin='round';
+  if(m==='draw'){
+    c.strokeStyle=col;
+    if(S.glow)c.shadowColor=col,c.shadowBlur=14;
+  }else{c.strokeStyle='rgba(0,0,0,1)';c.shadowBlur=0;}
+  c.beginPath();c.moveTo(x,y);
+  document.body.classList.add('drawing');
+  S.drawing=true;
+}
+function addStroke(x,y){
+  if(!S.cur)return;
+  const p=S.cur.pts,last=p[p.length-1];
+  if(Math.hypot(x-last[0],y-last[1])<2.5)return;
+  p.push([x,y]);
+  // eraser poofs — little puffs where the line disappears
+  if(S.cur.mode==='erase'&&S._lastPoof){
+    const dx=x-S._lastPoof.x,dy=y-S._lastPoof.y;
+    if(Math.hypot(dx,dy)>70){poof(x,y,true);S._lastPoof={x,y};}
+  }
+  const c=ictx;
+  c.lineTo(x,y);c.stroke();
+  c.beginPath();c.moveTo(x,y);
+  if(p.length>3000){endStroke();beginStroke(x,y);}
+}
+function endStroke(){
+  if(!S.cur)return;
+  if(S.cur.mode==='draw')S.cur.color=brushColor(); // freeze the hue the stroke ended on
+  if(S.cur.pts.length>1)S.strokes.push(S.cur);
+  S.cur=null;
+  saveDrawingsDebounced();
+  clearTimeout(endStroke._t);
+  endStroke._t=setTimeout(()=>{document.body.classList.remove('drawing');S.drawing=false;},2000);
+}
+function replayStrokes(){
+  ictx.setTransform(S.dpr,0,0,S.dpr,0,0);
+  ictx.globalCompositeOperation='source-over';
+  ictx.clearRect(0,0,ink.width,ink.height);
+  for(const st of S.strokes)drawStrokeSmooth(st);
+}
+function drawStrokeSmooth(st){
+  const pts=st.pts;
+  if(pts.length<2)return;
+  const c=ictx;
+  c.globalCompositeOperation=st.mode==='erase'?'destination-out':'source-over';
+  c.globalAlpha=st.mode==='erase'?1:(st.opacity===undefined?1:st.opacity);
+  c.lineWidth=st.size;c.lineCap='round';c.lineJoin='round';
+  if(st.mode==='draw'){
+    const col=typeof st.color==='number'?PALETTE[st.color].c:st.color; // old saves: index, new: string
+    c.strokeStyle=col;
+    if(S.glow)c.shadowColor=col,c.shadowBlur=14;
+    else c.shadowBlur=0;
+  }else{c.strokeStyle='rgba(0,0,0,1)';c.shadowBlur=0;}
+  // midpoint quadratic smoothing — silky curves even when drawing fast
+  c.beginPath();
+  c.moveTo(pts[0][0],pts[0][1]);
+  for(let i=1;i<pts.length-1;i++){
+    const mx=(pts[i][0]+pts[i+1][0])/2,my=(pts[i][1]+pts[i+1][1])/2;
+    c.quadraticCurveTo(pts[i][0],pts[i][1],mx,my);
+  }
+  c.lineTo(pts[pts.length-1][0],pts[pts.length-1][1]);
+  c.stroke();
+  c.shadowBlur=0;
+}
+function undo(){
+  if(!S.strokes.length){toast('NOTHING TO UNDO');return;}
+  S.strokes.pop();replayStrokes();saveDrawings();toast('UNDO');
+}
+function clearAll(){
+  S.strokes.length=0;replayStrokes();saveDrawings();toast('CLEARED');
+}
+function cycleColor(dir){
+  S.color=(S.color+dir+PALETTE.length)%PALETTE.length;
+  paintIndicators();
+  toast(PALETTE[S.color].name);
+}
+
+/* ==========================================================================
+   PERSISTENCE + EXPORT
+   ========================================================================== */
+const LS_KEY='omnimotion.v1';
+let saveTimer=null;
+function saveDrawings(){try{if(!S.strokes.length)return;localStorage.setItem(LS_KEY,JSON.stringify({strokes:S.strokes}));}catch(e){}}
+function saveDrawingsDebounced(){clearTimeout(saveTimer);saveTimer=setTimeout(saveDrawings,400);}
+function loadDrawings(){
+  try{
+    const raw=localStorage.getItem(LS_KEY);
+    if(raw){
+      const d=JSON.parse(raw);
+      if(d.strokes&&d.strokes.length){S.strokes=d.strokes;replayStrokes();}
+    }
+  }catch(e){}
+}
+function exportPNG(){
+  if(!S.camOn||!cam.videoWidth){toast('CAMERA NOT READY');return;}
+  const out=makeCanvas(S.w*S.dpr,S.h*S.dpr);
+  const c=out.getContext('2d');
+  c.setTransform(S.dpr,0,0,S.dpr,0,0);
+  c.filter='brightness('+S.brightness+') contrast('+S.contrast+') saturate('+S.sat+')';
+  if(S.flip){c.translate(S.w,0);c.scale(-1,1);}
+  // same cover-crop as the live view
+  const vw=cam.videoWidth||1,vh=cam.videoHeight||1;
+  const va=vw/vh,sa=S.w/S.h;
+  let dw=S.w,dh=S.h;
+  if(va>sa){dh=S.h;dw=S.h*va;}else{dw=S.w;dh=S.w/va;}
+  c.drawImage(cam,(S.w-dw)/2,(S.h-dh)/2,dw,dh);
+  c.filter='none';
+  c.drawImage(ink,0,0,S.w,S.h);
+  const a=document.createElement('a');
+  a.download='omnimotion-'+Date.now()+'.png';
+  a.href=out.toDataURL('image/png');
+  a.click();
+  toast('PNG SAVED');
+}
+
+/* ==========================================================================
+   OPTIONAL PARTICLES — smoke that follows your hand (off by default)
+   ========================================================================== */
+const P_MAX=1000;
+const px=new Float32Array(P_MAX),py=new Float32Array(P_MAX),pvx=new Float32Array(P_MAX),pvy=new Float32Array(P_MAX);
+const pa=new Float32Array(P_MAX),pLife=new Float32Array(P_MAX),pMax=new Float32Array(P_MAX);
+let pTop=0;
+function spawnParticles(dt){
+  if(!S.particles)return;
+  const budget=Math.min(S.pCount,700)*dt*4;
+  let n=(budget|0);
+  const strokes=S.strokes;
+  for(let s=strokes.length-1;s>=0&&n>0;s--){
+    const st=strokes[s];if(st.mode!=='draw')continue;
+    const pts=st.pts;
+    for(let i=pts.length-1;i>=0&&n>0;i-=3){
+      const id=pTop++;if(id>=P_MAX)break;
+      const jitter=7;
+      px[id]=pts[i][0]+rand(-jitter,jitter);py[id]=pts[i][1]+rand(-jitter,jitter);
+      pvx[id]=rand(-14,14);pvy[id]=rand(-22,-4);
+      pLife[id]=1e-4;pMax[id]=rand(1.6,3.4);
+      pa[id]=rand(0.12,0.3);
+      n--;
+    }
+    if(n<=0)break;
+  }
+  if(pTop>=P_MAX)pTop=0;
+}
+function updateParticles(dt){
+  if(!S.particles)return;
+  const t=S.time;
+  const follow=HandR.vis>0.3;
+  for(let i=0;i<P_MAX;i++){
+    if(pLife[i]<=0)continue;
+    pLife[i]+=dt;
+    if(pLife[i]>pMax[i]){pLife[i]=0;continue;}
+    // curl-ish drift + gentle pull toward the right hand
+    if(follow){pvx[i]+=(HandR.sx-px[i])*0.35*dt;pvy[i]+=(HandR.sy-py[i])*0.35*dt;}
+    const a=t*0.8+py[i]*0.003;
+    pvx[i]+=Math.cos(a)*12*dt;pvx[i]*=0.985;
+    pvy[i]+=Math.sin(a*1.3)*10*dt;pvy[i]*=0.982;
+    px[i]+=pvx[i]*dt;py[i]+=pvy[i]*dt;
+  }
+}
+function drawParticles(c){
+  if(!S.particles)return;
+  c.globalCompositeOperation='lighter';
+  for(let i=0;i<P_MAX;i++){
+    if(pLife[i]<=0)continue;
+    const f=1-pLife[i]/pMax[i];
+    const col=PALETTE[Math.min(PALETTE.length-1,(S.color+2)%PALETTE.length)];
+    c.globalAlpha=pa[i]*f;
+    c.fillStyle=col.c;
+    const r=1.4+f*1.6;
+    c.fillRect(px[i]-r,py[i]-r,r*2,r*2);
+  }
+  c.globalAlpha=1;c.globalCompositeOperation='source-over';
+}
+
+/* ==========================================================================
+   POOF RINGS — satisfying little puffs (stroke start + eraser travel)
+   ========================================================================== */
+function poof(x,y,erase){
+  fxRings.push({x,y,r:2+(erase?12:5),life:0.4,col:erase?'#ff00a0':'#00f0ff'});
+  if(fxRings.length>80)fxRings.shift();
+}
+/* feedback helpers — green pinch confirm flash, indicator pulse */
+function greenFlash(){greenFlashT=0.5;}
+function whiteFlash(){whiteFlashT=0.5;}
+function undoFloat(){undoFloatT=0.9;}
+function pulseEl(id){
+  const el=$(id);
+  if(!el)return;
+  el.classList.remove('pulse');void el.offsetWidth;el.classList.add('pulse');
+  setTimeout(()=>el.classList.remove('pulse'),650);
+}
+function drawRings(c){
+  if(!fxRings.length)return;
+  c.globalCompositeOperation='lighter';
+  for(const R of fxRings){
+    const f=R.life/0.4;
+    c.globalAlpha=f*0.7;
+    c.strokeStyle=R.col;
+    c.lineWidth=2;
+    c.beginPath();c.arc(R.x,R.y,R.r+(1-f)*30,0,TAU);c.stroke();
+  }
+  c.globalAlpha=1;c.globalCompositeOperation='source-over';
+}
+
+/* ==========================================================================
+   COMPOSITE — video + ink(+fx) + particles + rings + cursor
+   ========================================================================== */
+let S_TIME=0;
+/* screen <-> scene coords (scene is the pre-zoom drawing surface) */
+function viewToSceneX(sx){return S.viewX+(sx-S.w/2)/S.viewScale;}
+function viewToSceneY(sy){return S.viewY+(sy-S.h/2)/S.viewScale;}
+
+function composite(slow){
+  const c=fctx,W=S.w,H=S.h;
+  c.setTransform(S.dpr,0,0,S.dpr,0,0);
+  c.globalCompositeOperation='source-over';c.globalAlpha=1;
+  c.clearRect(0,0,W,H);
+  /* ---- content pass — everything lives in scene space, zoom/pan applies ---- */
+  c.save();
+  c.translate(W/2,H/2);
+  c.scale(S.viewScale,S.viewScale);
+  c.translate(-S.viewX,-S.viewY);
+  // 1. webcam, cover-cropped + mirrored + camera filters (or flat dark w/o cam)
+  if(S.camOn&&cam.readyState>=2&&cam.videoWidth>0){
+    c.filter='brightness('+S.brightness+') contrast('+S.contrast+') saturate('+S.sat+')';
+    if(S.flip){c.translate(W,0);c.scale(-1,1);}
+    const vw=cam.videoWidth,vh=cam.videoHeight;
+    const va=vw/vh,sa=W/H;
+    let dw=W,dh=H;
+    if(va>sa){dh=H;dw=H*va;}else{dw=W;dh=W/va;}
+    c.drawImage(cam,(W-dw)/2,(H-dh)/2,dw,dh);
+    c.setTransform(S.dpr,0,0,S.dpr,0,0);
+    c.transform(S.viewScale,0,0,S.viewScale,W/2-S.viewX*S.viewScale,H/2-S.viewY*S.viewScale);
+    c.filter='none';
+  }else{
+    c.fillStyle='#05070c';c.fillRect(0,0,W,H);
+  }
+  // 2. ink — with optional chroma split + glow + bloom
+  if(S.chroma){
+    c.globalCompositeOperation='lighter';
+    c.globalAlpha=0.5;
+    c.drawImage(ink,2,0);
+    c.drawImage(ink,-2,0);
+    c.globalAlpha=1;c.globalCompositeOperation='source-over';
+  }
+  if(S.glow){
+    c.filter='blur('+(4+10*S.glowAmt)+'px)';
+    c.globalAlpha=0.55*S.glowAmt;
+    c.drawImage(ink,0,0);
+    c.filter='none';c.globalAlpha=1;
+  }
+  c.drawImage(ink,0,0);
+  if(S.bloom&&!S.lowPerf){ // fps<45 -> bloom off automatically
+    c.globalCompositeOperation='lighter';
+    c.filter='blur(10px)';
+    c.globalAlpha=0.35*S.bloomAmt;
+    c.drawImage(ink,0,0);
+    c.filter='none';c.globalAlpha=1;c.globalCompositeOperation='source-over';
+  }
+  // 3. particles — skipped when the frame chugs OR fps<45 (drawing always wins)
+  if(!slow&&!S.lowPerf){
+    spawnParticles(1/60);
+    updateParticles(1/60);
+    drawParticles(c);
+  }
+  // 4. poof rings
+  drawRings(c);
+  c.restore();
+  /* ---- screen-space passes (UI-ish, not zoomed) ---- */
+  // 5. vignette + grain (grain dies with low fps — drawing always wins)
+  if(S.vignette)c.drawImage(vign,0,0,W,H);
+  if(S.grain&&!S.lowPerf)c.drawImage(noiseTex,(Math.random()*32)|0,(Math.random()*32)|0,W,H);
+  // 5b. white flash when clearing, floating UNDO text
+  if(whiteFlashT>0){
+    c.fillStyle='rgba(255,255,255,'+(0.8*clamp(whiteFlashT/0.5,0,1))+')';
+    c.fillRect(0,0,W,H);
+  }
+  if(undoFloatT>0){
+    const f=clamp(undoFloatT/0.9,0,1);
+    c.globalAlpha=f;
+    c.fillStyle='#39ff14';
+    c.font=(S.dpr*20)+'px "Courier New",monospace';
+    c.textAlign='center';
+    c.shadowColor='#39ff14';c.shadowBlur=12;
+    c.fillText('UNDO',W/2,H*0.45-(1-f)*42);
+    c.shadowBlur=0;c.globalAlpha=1;
+  }
+  // 5c. pause dim
+  if(S.pause){c.fillStyle='rgba(3,5,8,0.35)';c.fillRect(0,0,W,H);}
+  // 6. cursors — right = SELECTOR, left = NAVIGATOR
+  drawCursors(c);
+}
+
+/* ==========================================================================
+   CURSORS — right hand = tool (mode colored), left hand = modifier.
+   Fade in/out, sized by z-depth, bridged when close together.
+   ========================================================================== */
+function rightHandColor(){
+  if(state===ST.ERASE)return '#ff00a0';   // erasing = pink
+  if(state===ST.MENU)return '#ffd700';    // selecting in the menu = gold
+  return state===ST.DRAW?'#00f0ff':'#e8f4ff'; // drawing = cyan, idle = white
+}
+function leftHandColor(){
+  return state===ST.MENU?'#ffd700':'#8a9aa8'; // navigating = gold, idle = gray
+}
+function drawCursors(c){
+  const R=HandR,L=HandL;
+  if(R.vis>0.02)drawHandCursor(c,R,rightHandColor(),true);
+  if(L.vis>0.02)drawHandCursor(c,L,leftHandColor(),false);
+  // role tags while the menu is open: NAVIGATE under left, SELECT under right
+  if(state===ST.MENU&&S.drawerOpen){
+    if(L.vis>0.02)drawCursorTag(c,L,'NAVIGATE');
+    if(R.vis>0.02)drawCursorTag(c,R,'SELECT');
+  }
+  // bridge — a thin link between the hands when they're close
+  if(R.vis>0.4&&L.vis>0.4){
+    const dx=R.sx-L.sx,dy=R.sy-L.sy,d=Math.hypot(dx,dy);
+    const maxD=Math.min(S.w,S.h)*0.55;
+    if(d<maxD){
+      c.globalCompositeOperation='lighter';
+      c.strokeStyle='rgba(0,240,255,'+(0.28*(1-d/maxD))+')';
+      c.lineWidth=1.5;
+      c.beginPath();c.moveTo(L.sx,L.sy);c.lineTo(R.sx,R.sy);c.stroke();
+      c.globalCompositeOperation='source-over';
+    }
+  }
+}
+function drawHandCursor(c,h,col,primary){
+  const x=h.sx,y=h.sy;
+  const r=clamp(Math.min(S.w,S.h)*0.021,15,24)*(0.8+h.z*0.55); // closer hand = bigger cursor
+  const a=h.vis;
+  // green confirm flash (right hand only)
+  if(primary&&greenFlashT>0){
+    const f=clamp(greenFlashT/0.5,0,1);
+    c.globalCompositeOperation='lighter';
+    c.strokeStyle=rgba(57,255,20,f);
+    c.lineWidth=3;
+    c.beginPath();c.arc(x,y,r+18*(1-f)+4,0,TAU);c.stroke();
+    c.globalCompositeOperation='source-over';
+  }
+  // pinch loading ring (0.3s) when it matters — menu / color / size
+  if(primary&&h.pinch&&state===ST.MENU){
+    const p=Math.min(1,(performance.now()-h.pinchT)/300);
+    c.strokeStyle=rgba(255,215,0,0.95);
+    c.lineWidth=2.5;
+    c.beginPath();c.arc(x,y,r+10,-Math.PI/2,-Math.PI/2+p*TAU);c.stroke();
+  }
+  c.globalCompositeOperation='lighter';
+  c.globalAlpha=a;
+  c.shadowColor=col;c.shadowBlur=14;
+  c.fillStyle=col;
+  c.beginPath();c.arc(x,y,r*0.42,0,TAU);c.fill();
+  c.shadowBlur=0;
+  c.globalCompositeOperation='source-over';
+  c.strokeStyle=rgba(255,255,255,0.55);
+  c.lineWidth=1.4;
+  c.beginPath();c.arc(x,y,r,0,TAU);c.stroke();
+  c.globalAlpha=1;
+}
+function drawCursorTag(c,h,txt){
+  c.globalAlpha=0.92;
+  c.fillStyle='#ffffff';
+  c.font=(S.dpr*10)+'px "Courier New",monospace';
+  c.textAlign='center';
+  c.shadowColor='#000';c.shadowBlur=5;
+  c.fillText(txt,h.sx,h.sy+24);
+  c.shadowBlur=0;c.globalAlpha=1;
+}
+
+/* ==========================================================================
+   MAIN LOOP — 60fps render, cursor lerped hard between detections
+   ========================================================================== */
+let _lastT=performance.now(),fpsEMA=60;
+function frame(t){
+  requestAnimationFrame(frame);
+  const now=performance.now();
+  const fdt=now-_lastT;_lastT=now;
+  const slow=fdt>28; // frame chugging -> skip particle work, keep drawing smooth
+  fpsEMA=fpsEMA*0.95+(1000/Math.max(fdt,0.1))*0.05;
+  if(fpsEMA<50)S.lowPerf=true;      // under 50fps: kill particles + effects now
+  else if(fpsEMA>55)S.lowPerf=false;
+  S_TIME=t/1000;S.time=t/1000;
+  // per-hand smoothing — lerp factor 0.3, stepped per render frame, with
+  // velocity prediction so a dropped detection never snaps the cursor back.
+  // When a hand leaves frame: hold its last position for 10 frames, THEN
+  // fade out over 0.3s. No instant vanish, no phantom cursor.
+  const k=0.3;
+  for(const h of [HandR,HandL]){
+    if(h.seen&&h.lastSeen){
+      h.lost=0;
+      const age=Math.min(now-h.lastSeen,200);
+      const px=h.x+h.vx*(age/1000),py=h.y+h.vy*(age/1000);
+      h.sx+=(px-h.sx)*k;
+      h.sy+=(py-h.sy)*k;
+      h.vis=Math.min(1,h.vis+0.15);
+    }else{
+      h.lost++;
+      if(h.lost>10)h.vis=Math.max(0,h.vis-fdt/300); // 10-frame hold, then fade
+    }
+  }
+  S.track.visible=HandR.seen; // compatibility flag (touch mode)
+  composite(slow);
+  drawPIP();
+  // drawing — right hand, in scene coords, not paused, not pinching
+  if((state===ST.DRAW||state===ST.ERASE)&&!S.pause){
+    const h=HandR;
+    if(h.vis>0.5&&!h.pinch){
+      const sx=viewToSceneX(h.sx),sy=viewToSceneY(h.sy);
+      if(!S.cur)beginStroke(sx,sy);else addStroke(sx,sy);
+    }else endStroke();
+  }else endStroke();
+  // age the poof rings + flashes
+  const rdt=fdt/1000;
+  for(let i=fxRings.length-1;i>=0;i--){fxRings[i].life-=rdt;if(fxRings[i].life<=0)fxRings.splice(i,1);}
+  if(greenFlashT>0)greenFlashT-=rdt;
+  if(whiteFlashT>0)whiteFlashT-=rdt;
+  if(undoFloatT>0)undoFloatT-=rdt;
+}
+requestAnimationFrame(frame);
+
+/* ==========================================================================
+   PIP — webcam + hand landmarks (the ONLY tracking visualization)
+   ========================================================================== */
+const pipCanvas=$('pip-canvas');
+function drawPIP(){
+  const wrap=$('pip-wrap');
+  if(!wrap.classList.contains('on'))return;
+  const pc=pipCanvas.getContext('2d');
+  const w=wrap.clientWidth,h=wrap.clientHeight;
+  if(!w||!h)return;
+  if(pipCanvas.width!==w)pipCanvas.width=w;
+  if(pipCanvas.height!==h)pipCanvas.height=h;
+  pc.clearRect(0,0,w,h);
+  // the PIP shows the FULL frame (no crop) — map directly, mirrored like the video
+  const pw=w,ph=h;
+  const toX=nx=>S.flip?(1-nx)*pw:nx*pw;
+  const toY=ny=>ny*ph;
+  const LINKS=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+  // both hands, color-coded: right = cyan, left = green
+  for(const hand of [HandR,HandL]){
+    const lm=hand.lm;
+    if(!lm||!hand.vis)continue;
+    pc.globalCompositeOperation='lighter';
+    pc.lineWidth=1.4;
+    pc.strokeStyle=hand===HandR?'rgba(0,240,255,0.9)':'rgba(57,255,20,0.9)';
+    for(const [a,b] of LINKS){
+      if(!lm[a]||!lm[b])continue; // sparse/incomplete landmark set — never crash the loop
+      pc.beginPath();
+      pc.moveTo(toX(lm[a].x),toY(lm[a].y));
+      pc.lineTo(toX(lm[b].x),toY(lm[b].y));
+      pc.stroke();
+    }
+    pc.fillStyle='rgba(255,255,255,0.95)';
+    for(let i=0;i<21;i++){if(!lm[i])continue;pc.beginPath();pc.arc(toX(lm[i].x),toY(lm[i].y),2,0,TAU);pc.fill();}
+  }
+  // brush-size dot at the right hand fingertip
+  if(HandR.lm&&HandR.vis){const lm=HandR.lm;
+    pc.fillStyle=brushColor();
+    pc.beginPath();pc.arc(toX(lm[8].x),toY(lm[8].y),clamp(S.size/2,3,14),0,TAU);pc.fill();
+  }
+  pc.globalCompositeOperation='source-over';
+}
+
+/* ==========================================================================
+   DRAWER — opened by 3 fingers (or the hamburger). The hand is a SELECTOR:
+   up/down scrolls the highlight, pinch activates the highlighted row.
+   ========================================================================== */
+function toggleMenu(){
+  if(state===ST.MENU)setState(stateAfterMenu());
+  else{menuEdit=null;setState(ST.MENU);}
+}
+$('burger').onclick=toggleMenu;
+$('drawer-close').onclick=()=>{if(state===ST.MENU)setState(stateAfterMenu());};
+
+function buildMenu(){
+  const body=$('drawer-body');
+  body.innerHTML=MENU_ROWS.map((r,i)=>'<div class="mrow" data-i="'+i+'"><span class="mlbl">'+r.label+'</span><span class="mval"></span><span class="marr">▶</span>'+(r.type==='val'?'<div class="mbar"><i></i></div>':'')+'</div>').join('');
+  // mouse / touch fallback: click a row, wheel adjusts while editing
+  body.addEventListener('click',e=>{
+    const row=e.target.closest('.mrow');
+    if(!row)return;
+    menuIdx=+row.dataset.i;
+    refreshMenu();
+    menuActivate();
+  });
+  body.addEventListener('wheel',e=>{
+    if(menuEdit!==null){e.preventDefault();adjustMenuEdit(e.deltaY<0?1:-1);}
+  },{passive:false});
+  paintIndicators();
+  refreshMenu();
+}
+function paintIndicators(){
+  const col=brushColor();
+  const ci=$('color-ind');
+  ci.style.background=col;
+  ci.style.color=col;
+  $('size-val').textContent=S.size;
+  // brush size dots — the dot grows with the brush
+  const d=clamp(S.size,6,36);
+  const dot=$('size-ind').querySelector('.dot');
+  dot.style.width=d+'px';dot.style.height=d+'px';
+  dot.style.background=col;
+  dot.style.boxShadow='0 0 10px '+col;
+}
+
+/* ==========================================================================
+   CHEAT SHEET + GESTURE LABEL + TOAST
+   ========================================================================== */
+function showCheat(){
+  const el=$('cheat');
+  el.innerHTML='<h1>TWO HANDS. SPLIT ROLES.</h1>'+
+    '<div class="row"><b>LEFT · 3 FINGERS</b><span>OPEN / SCROLL MENU</span></div>'+
+    '<div class="row"><b>LEFT · UP / DOWN</b><span>HIGHLIGHT MOVES</span></div>'+
+    '<div class="row"><b>LEFT · CLOSE HAND</b><span>CLOSE MENU</span></div>'+
+    '<div class="row"><b>RIGHT · 1 FINGER</b><span>DRAW</span></div>'+
+    '<div class="row"><b>RIGHT · 2 FINGERS</b><span>ERASE</span></div>'+
+    '<div class="row"><b>RIGHT · PINCH</b><span>CLICK ROW / CONFIRM</span></div>';
+  el.classList.add('show');
+  setTimeout(()=>el.classList.remove('show'),8000);
+}
+let glT=null;
+function showGesture(name,color,persist){
+  const el=$('glabel');
+  el.textContent=name;
+  el.style.color=color||'#00f0ff';
+  el.classList.add('show');
+  clearTimeout(glT);
+  if(!persist)glT=setTimeout(()=>el.classList.remove('show'),900);
+}
+function hideGesture(){clearTimeout(glT);$('glabel').classList.remove('show');}
+let toastT=null;
+function toast(msg){
+  const el=$('toast');
+  el.textContent=msg;
+  el.classList.add('show');
+  clearTimeout(toastT);
+  toastT=setTimeout(()=>el.classList.remove('show'),1100);
+}
+
+/* ==========================================================================
+   PIP DRAG + RESIZE
+   ========================================================================== */
+(function bindPIP(){
+  const wrap=$('pip-wrap');
+  let drag=false,ox=0,oy=0;
+  wrap.addEventListener('pointerdown',e=>{
+    if(e.target.id==='pip-x'||e.target.id==='pip-size')return;
+    drag=true;ox=e.clientX-wrap.offsetLeft;oy=e.clientY-wrap.offsetTop;
+    try{wrap.setPointerCapture(e.pointerId);}catch(err){}
+  });
+  wrap.addEventListener('pointermove',e=>{
+    if(!drag)return;
+    wrap.style.left=clamp(e.clientX-ox,4,window.innerWidth-wrap.offsetWidth-4)+'px';
+    wrap.style.top=clamp(e.clientY-oy,4,window.innerHeight-wrap.offsetHeight-4)+'px';
+    wrap.style.right='auto';wrap.style.bottom='auto';
+  });
+  wrap.addEventListener('pointerup',()=>drag=false);
+  wrap.addEventListener('pointercancel',()=>drag=false);
+  $('pip-size').onclick=e=>{e.stopPropagation();
+    const order=['size-s','size-m','size-l'];
+    const cur=order.findIndex(c=>wrap.classList.contains(c));
+    if(cur>=0)wrap.classList.remove(order[cur]);
+    wrap.classList.add(order[(cur+1)%order.length]);
+  };
+  $('pip-x').onclick=e=>{e.stopPropagation();wrap.classList.remove('on');};
+})();
+
+/* ==========================================================================
+   TOUCH — tap with your real finger works too (even without the camera)
+   ========================================================================== */
+(function bindTouch(){
+  const cv=fx;
+  let touches=new Set();
+  const toScene=(e)=>{const r=cv.getBoundingClientRect();
+    return {x:viewToSceneX((e.clientX-r.left)/r.width*S.w),y:viewToSceneY((e.clientY-r.top)/r.height*S.h)};};
+  cv.addEventListener('pointerdown',e=>{
+    if(e.pointerType!=='touch')return;
+    touches.add(e.pointerId);
+    // 1 finger = draw, 2 = erase, 3 = menu — a phone-only control scheme
+    if(touches.size===1){const p=toScene(e);beginStroke(p.x,p.y);}
+    else if(touches.size===2){endStroke();const p=toScene(e);beginStroke(p.x,p.y,true);}
+    else if(touches.size===3){endStroke();toggleMenu();}
+  });
+  cv.addEventListener('pointermove',e=>{
+    if(e.pointerType!=='touch'||!S.cur)return;
+    const p=toScene(e);
+    addStroke(p.x,p.y);
+  });
+  cv.addEventListener('pointerup',e=>{touches.delete(e.pointerId);if(touches.size===0)endStroke();});
+  cv.addEventListener('pointercancel',e=>{touches.delete(e.pointerId);if(touches.size===0)endStroke();});
+  cv.style.pointerEvents='auto';
+  cv.style.touchAction='none';
+})();
+
+/* ==========================================================================
+   RESIZE + BOOT
+   ========================================================================== */
+function resize(){
+  const w=window.innerWidth||0,h=window.innerHeight||0;
+  if(w<2||h<2){clearTimeout(resize._rt);resize._rt=setTimeout(resize,200);return;}
+  S.w=w;S.h=h;
+  S.dpr=Math.min(window.devicePixelRatio||1,1.75);
+  fx.width=Math.round(w*S.dpr);fx.height=Math.round(h*S.dpr);
+  // resizing a canvas clears it — redraw from the vector strokes
+  ink.width=Math.max(2,fx.width);ink.height=Math.max(2,fx.height);
+  replayStrokes();
+  updateCrop();
+  S.viewScale=1;S.viewX=w/2;S.viewY=h/2; // reset the view on any resize
+}
+window.addEventListener('resize',resize);
+window.addEventListener('orientationchange',()=>setTimeout(resize,250));
+
+function boot(){
+  buildMenu();
+  $('color-ind').onclick=()=>cycleColor(1); // mouse/touch: tap the dot to cycle colors
+  resize();
+  loadDrawings();
+  loadMediaPipe().then(()=>{
+    detectLoop();
+  }).catch(()=>{
+    toast('MEDIAPIPE FAILED — TOUCH / MOUSE STILL WORKS');
+  });
+  // auto-save every 3 seconds — refresh-proof art
+  setInterval(()=>{if(S.strokes.length)saveDrawings();},3000);
+  // keep the PIP visible once the stream is live
+  const check=setInterval(()=>{
+    if(S.camOn&&cam.videoWidth>0){
+      $('pip-wrap').classList.add('on');
+      clearInterval(check);
+    }
+  },300);
+}
+boot();
+</script>
+</body>
+</html>
